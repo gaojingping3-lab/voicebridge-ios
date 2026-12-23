@@ -16,6 +16,8 @@
 #define kScratchMax   2048
 #define kMaxCallUnits 8
 
+static void VBStopLocalPreview(void);
+
 typedef struct {
     AudioUnit unit;
     BOOL isCallUnit;
