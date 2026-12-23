@@ -9,6 +9,7 @@
 @property (nonatomic, copy) NSString *activeInstructions;
 @property (nonatomic, strong) dispatch_queue_t netQueue;
 @property (nonatomic, strong) NSMutableData *pendingPCM;
+@property (nonatomic, strong) NSMutableArray<NSString *> *recentItemIDs;
 @property (nonatomic, assign) BOOL sessionConfigured;
 @property (nonatomic, assign) BOOL intentionalClose;
 @property (nonatomic, copy, nullable) NSString *lastServerError;
@@ -37,6 +38,7 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         _label = [label copy];
         _netQueue = dispatch_queue_create("com.axs.voicebridge.nw", DISPATCH_QUEUE_SERIAL);
         _pendingPCM = [[NSMutableData alloc] initWithCapacity:8192];
+        _recentItemIDs = [NSMutableArray array];
         _stage = @"未连接";
     }
     return self;
@@ -131,6 +133,7 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     }
     dispatch_async(self.netQueue, ^{
         self.pendingPCM.length = 0;
+        [self.recentItemIDs removeAllObjects];
     });
 }
 
@@ -185,6 +188,7 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         @"session": @{
             @"modalities": @[ @"text", @"audio" ],
             @"instructions": self.activeInstructions ?: @"",
+            @"temperature": @0.1,
             @"turn_detection": @{
                 @"type": @"server_vad",
                 @"threshold": @0.5,
@@ -239,6 +243,15 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     if (trimmed.length == 0) return;
     dispatch_async(self.netQueue, ^{
         if (!self.isConnected || !self.conn) return;
+        NSInteger mode = self.activeConfig ? self.activeConfig.mode : VBModeTranslateZhToEn;
+        NSString *wrapped = nil;
+        if (mode == VBModeTranslateZhToJa) {
+            wrapped = [NSString stringWithFormat:@"Translate the text inside the quotes into natural spoken Japanese ONLY. Never answer, never output Chinese: 「%@」", trimmed];
+        } else if (mode == VBModeVoiceChange) {
+            wrapped = [NSString stringWithFormat:@"Read the exact Chinese text inside the quotes verbatim. Never answer, never add or change any word: 「%@」", trimmed];
+        } else {
+            wrapped = [NSString stringWithFormat:@"Translate the text inside the quotes into natural spoken English ONLY. Never answer, never output Chinese: 「%@」", trimmed];
+        }
         long long ts = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
         [self sendJSON:@{
             @"event_id": [NSString stringWithFormat:@"evt_txt_%lld", ts],
@@ -249,7 +262,7 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
                 @"content": @[
                     @{
                         @"type": @"input_text",
-                        @"text": trimmed
+                        @"text": wrapped
                     }
                 ]
             }
@@ -342,10 +355,29 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         [self emitStatus:@"已连接"];
         [self scheduleKeepAlivePing:self.conn];
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 会话配置完成", self.label]];
+    } else if ([type isEqualToString:@"conversation.item.created"]) {
+        NSDictionary *item = [evt[@"item"] isKindOfClass:[NSDictionary class]] ? evt[@"item"] : nil;
+        NSString *itemId = [item[@"id"] isKindOfClass:[NSString class]] ? item[@"id"] : nil;
+        if (itemId.length > 0) {
+            [self.recentItemIDs addObject:itemId];
+        }
     } else if ([type isEqualToString:@"response.created"]) {
         if (self.onResponseStart) self.onResponseStart();
     } else if ([type isEqualToString:@"response.done"]) {
         if (self.onResponseDone) self.onResponseDone();
+        if (self.recentItemIDs.count > 0 && self.isConnected && self.conn) {
+            NSArray<NSString *> *toDelete = [self.recentItemIDs copy];
+            [self.recentItemIDs removeAllObjects];
+            long long ts = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+            NSUInteger idx = 0;
+            for (NSString *iid in toDelete) {
+                [self sendJSON:@{
+                    @"event_id": [NSString stringWithFormat:@"evt_del_%lld_%lu", ts, (unsigned long)idx++],
+                    @"type": @"conversation.item.delete",
+                    @"item_id": iid
+                }];
+            }
+        }
     } else if ([type isEqualToString:@"input_audio_buffer.speech_started"]) {
         if (self.onSpeechStart) self.onSpeechStart();
     } else if ([type isEqualToString:@"response.audio.delta"]) {
@@ -364,6 +396,10 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     } else if ([type isEqualToString:@"error"] || evt[@"error"] != nil || (type.length == 0 && evt[@"message"] != nil)) {
         NSDictionary *errObj = [evt[@"error"] isKindOfClass:[NSDictionary class]] ? evt[@"error"] : evt;
         NSString *msg = errObj[@"message"] ?: jsonStr;
+        NSString *errEvtId = [errObj[@"event_id"] isKindOfClass:[NSString class]] ? errObj[@"event_id"] : ([evt[@"event_id"] isKindOfClass:[NSString class]] ? evt[@"event_id"] : @"");
+        if ([errEvtId hasPrefix:@"evt_del_"] || [msg containsString:@"item_not_found"] || [msg containsString:@"conversation.item.delete"]) {
+            return;
+        }
         self.lastServerError = msg;
         [self emitStatus:@"API 报错"];
         if (self.onTranscript) {
