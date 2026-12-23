@@ -15,6 +15,8 @@
 @property (nonatomic, copy, nullable) void (^completion)(BOOL ok, NSString *title, NSString *detail);
 @property (nonatomic, assign) BOOL finished;
 @property (nonatomic, copy) NSString *modelName;
+@property (nonatomic, copy) NSString *stage;
+@property (nonatomic, copy) NSString *targetHost;
 - (void)verifyConfig:(VBConfig *)config completion:(void (^)(BOOL ok, NSString *title, NSString *detail))completion;
 - (void)cancel;
 @end
@@ -53,6 +55,7 @@
     self.finished = NO;
     self.completion = completion;
     self.modelName = config.modelName.length > 0 ? config.modelName : @"qwen3.8-omni-flash-realtime";
+    self.stage = @"1.握手阶段";
 
     NSString *key = [config.apiKey stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (key.length == 0) {
@@ -83,9 +86,14 @@
         [self finishWithOK:NO title:@"接口地址无效" detail:[NSString stringWithFormat:@"无法解析地址：%@，请检查业务空间 ID。", urlStr]];
         return;
     }
+    self.targetHost = url.host ?: urlStr;
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     [req setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
+    NSString *ws = [config.workspaceId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (ws.length > 0) {
+        [req setValue:ws forHTTPHeaderField:@"X-DashScope-WorkSpace"];
+    }
     req.timeoutInterval = 10.0;
 
     NSURLSessionConfiguration *sc = [NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -100,7 +108,8 @@
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         __strong VBKeyVerifier *strongSelf = weakSelf;
         if (!strongSelf || strongSelf.finished) return;
-        [strongSelf finishWithOK:NO title:@"校验超时" detail:@"10 秒内未收到阿里云百炼服务器响应，请检查网络连接或代理设置。"];
+        NSString *msg = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n10 秒内未收到响应，请检查网络或代理。", strongSelf.stage, strongSelf.targetHost];
+        [strongSelf finishWithOK:NO title:@"校验超时" detail:msg];
     });
 }
 
@@ -112,7 +121,7 @@
         __strong VBKeyVerifier *strongSelf = weakSelf;
         if (!strongSelf || strongSelf.finished) return;
         if (error) {
-            [strongSelf handleNetworkError:error response:task.response];
+            [strongSelf handleNetworkError:error task:task];
             return;
         }
         if (message.type == NSURLSessionWebSocketMessageTypeString && message.string.length > 0) {
@@ -120,12 +129,13 @@
             NSDictionary *evt = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
             NSString *type = [evt isKindOfClass:[NSDictionary class]] ? evt[@"type"] : nil;
             if ([type isEqualToString:@"session.created"]) {
+                strongSelf.stage = @"3.已收session.created，等待session.updated";
                 NSDictionary *upd = @{
                     @"type": @"session.update",
                     @"session": @{
                         @"modalities": @[ @"text", @"audio" ],
                         @"voice": @"Tina",
-                        @"turn_detection": @{ @"type": @"server_vad", @"threshold": @0.5, @"silence_duration_ms": @550 }
+                        @"turn_detection": @{ @"type": @"server_vad", @"silence_duration_ms": @550 }
                     }
                 };
                 NSData *ud = [NSJSONSerialization dataWithJSONObject:upd options:0 error:nil];
@@ -138,7 +148,7 @@
                 return;
             }
             if ([type isEqualToString:@"session.updated"]) {
-                NSString *msg = [NSString stringWithFormat:@"API Key 有效！认证与实时语音会话配置全部通过。\n模型：%@", strongSelf.modelName];
+                NSString *msg = [NSString stringWithFormat:@"API Key 有效！认证与实时语音会话配置全部通过。\n地址：%@\n模型：%@", strongSelf.targetHost, strongSelf.modelName];
                 [strongSelf finishWithOK:YES title:@"校验通过" detail:msg];
                 return;
             }
@@ -146,7 +156,7 @@
                 NSDictionary *errObj = evt[@"error"];
                 NSString *code = [errObj isKindOfClass:[NSDictionary class]] ? (errObj[@"code"] ?: @"") : @"";
                 NSString *emsg = [errObj isKindOfClass:[NSDictionary class]] ? (errObj[@"message"] ?: @"服务端返回错误") : @"服务端返回错误";
-                NSString *detail = [NSString stringWithFormat:@"阿里云返回错误%@：\n%@", code.length > 0 ? [NSString stringWithFormat:@" (%@)", code] : @"", emsg];
+                NSString *detail = [NSString stringWithFormat:@"阶段：%@\n错误%@：%@", strongSelf.stage, code.length > 0 ? [NSString stringWithFormat:@" (%@)", code] : @"", emsg];
                 [strongSelf finishWithOK:NO title:@"密钥或服务异常" detail:detail];
                 return;
             }
@@ -155,45 +165,53 @@
     }];
 }
 
-- (void)handleNetworkError:(NSError *)error response:(NSURLResponse *)response {
+- (void)handleNetworkError:(NSError *)error task:(NSURLSessionTask *)task {
+    NSURLResponse *response = task.response;
     NSInteger httpCode = 0;
     if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
         httpCode = ((NSHTTPURLResponse *)response).statusCode;
     }
+    NSInteger wsCode = 0;
+    NSString *wsReason = @"";
+    if ([task isKindOfClass:[NSURLSessionWebSocketTask class]]) {
+        NSURLSessionWebSocketTask *wt = (NSURLSessionWebSocketTask *)task;
+        wsCode = (NSInteger)wt.closeCode;
+        if (wt.closeReason.length > 0) {
+            wsReason = [[NSString alloc] initWithData:wt.closeReason encoding:NSUTF8StringEncoding] ?: @"";
+        }
+    }
+
     if (httpCode == 401) {
         [self finishWithOK:NO title:@"API Key 错误 (401)" detail:@"阿里云拒绝了该密钥：请确认 API Key 是否正确、是否完整复制，或是否已在控制台被删除/禁用。"];
     } else if (httpCode == 403) {
         [self finishWithOK:NO title:@"无权访问 (403)" detail:@"密钥被拒绝访问该实时语音模型：请确认阿里云百炼已开通服务、账户有余额，且业务空间 ID 正确。"];
     } else if (httpCode == 404) {
-        [self finishWithOK:NO title:@"接口地址不存在 (404)" detail:@"请检查「业务空间 ID」是否填写有误（一般留空即可）。"];
+        [self finishWithOK:NO title:@"接口地址不存在 (404)" detail:[NSString stringWithFormat:@"地址 %@ 返回 404，请核对业务空间 ID。", self.targetHost]];
     } else if (httpCode >= 400) {
         [self finishWithOK:NO title:[NSString stringWithFormat:@"校验失败 (HTTP %ld)", (long)httpCode] detail:error.localizedDescription ?: @"服务器拒绝握手。"];
+    } else if (wsCode > 0) {
+        NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n关闭码：%ld\n原因：%@", self.stage, self.targetHost, (long)wsCode, wsReason.length > 0 ? wsReason : @"（服务端未附带原因）"];
+        [self finishWithOK:NO title:@"服务端关闭连接" detail:detail];
     } else {
-        [self finishWithOK:NO title:@"连接失败" detail:[NSString stringWithFormat:@"无法连接阿里云百炼服务器：%@", error.localizedDescription ?: @"请检查网络"]];
+        NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\nHTTP：%ld\n错误：%@", self.stage, self.targetHost, (long)httpCode, error.localizedDescription ?: @"未知错误"];
+        [self finishWithOK:NO title:@"连接失败" detail:detail];
     }
 }
 
 - (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didOpenWithProtocol:(NSString *)protocol {
-    // Wait up to 3s for session.created or error event; if server stays silent after 101 Switching Protocols, treat handshake auth as passed
-    __weak VBKeyVerifier *weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        __strong VBKeyVerifier *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.finished) return;
-        NSString *msg = [NSString stringWithFormat:@"API Key 有效！已完成 WebSocket 鉴权握手。\n模型：%@", strongSelf.modelName];
-        [strongSelf finishWithOK:YES title:@"校验通过" detail:msg];
-    });
+    self.stage = @"2.握手成功，等待session.created";
 }
 
 - (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode reason:(NSData *)reason {
     if (self.finished) return;
     NSString *r = reason.length > 0 ? [[NSString alloc] initWithData:reason encoding:NSUTF8StringEncoding] : @"";
-    NSString *detail = [NSString stringWithFormat:@"服务器主动断开了连接 (code=%ld)%@，请核对 API Key 是否有效。", (long)closeCode, r.length > 0 ? [NSString stringWithFormat:@"：%@", r] : @""];
+    NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n关闭码：%ld\n原因：%@", self.stage, self.targetHost, (long)closeCode, r.length > 0 ? r : @"（无）"];
     [self finishWithOK:NO title:@"校验未通过" detail:detail];
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     if (error && !self.finished) {
-        [self handleNetworkError:error response:task.response];
+        [self handleNetworkError:error task:task];
     }
 }
 
@@ -362,7 +380,7 @@
             __strong VBRootListController *s2 = weakSelf;
             if (!s2) return;
             s2.activeVerifier = nil;
-            [VBConfig appendLog:[NSString stringWithFormat:@"[密钥校验] %@ - %@", ok ? @"通过" : @"失败", title]];
+            [VBConfig appendLog:[NSString stringWithFormat:@"[密钥校验] %@ - %@ | %@", ok ? @"通过" : @"失败", title, detail]];
             void (^showResult)(void) = ^{
                 NSString *fullTitle = ok ? [NSString stringWithFormat:@"%@ ✓", title] : [NSString stringWithFormat:@"%@ ✕", title];
                 UIAlertController *res = [UIAlertController alertControllerWithTitle:fullTitle message:detail preferredStyle:UIAlertControllerStyleAlert];

@@ -12,6 +12,7 @@
 @property (nonatomic, assign) BOOL sessionConfigured;
 @property (nonatomic, assign) BOOL intentionalClose;
 @property (nonatomic, copy, nullable) NSString *lastServerError;
+@property (nonatomic, copy) NSString *stage;
 @end
 
 @implementation VBRealtimeClient
@@ -22,6 +23,7 @@
         _label = [label copy];
         _sendQueue = dispatch_queue_create("com.axs.voicebridge.ws", DISPATCH_QUEUE_SERIAL);
         _pendingPCM = [[NSMutableData alloc] initWithCapacity:8192];
+        _stage = @"未连接";
     }
     return self;
 }
@@ -48,6 +50,7 @@
     self.activeConfig = config;
     self.activeInstructions = instructions ?: @"";
     self.sessionConfigured = NO;
+    self.stage = @"握手阶段";
 
     NSString *urlStr = [config resolvedWebSocketURL];
     NSURL *url = [NSURL URLWithString:urlStr];
@@ -59,6 +62,10 @@
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     [req setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
+    NSString *ws = [config.workspaceId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (ws.length > 0) {
+        [req setValue:ws forHTTPHeaderField:@"X-DashScope-WorkSpace"];
+    }
     req.timeoutInterval = 15.0;
 
     NSURLSessionConfiguration *sc = [NSURLSessionConfiguration defaultSessionConfiguration];
@@ -88,6 +95,19 @@
     });
 }
 
+- (void)scheduleKeepAlivePing:(NSURLSessionWebSocketTask *)task {
+    __weak VBRealtimeClient *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        __strong VBRealtimeClient *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.intentionalClose || strongSelf.wsTask != task) return;
+        [task sendPingWithPongReceiveHandler:^(NSError * _Nullable pongError) {
+            if (!pongError) {
+                [strongSelf scheduleKeepAlivePing:task];
+            }
+        }];
+    });
+}
+
 - (void)sendJSON:(NSDictionary *)obj {
     if (!self.wsTask || !obj) return;
     NSError *err = nil;
@@ -103,12 +123,10 @@
 - (void)sendSessionUpdate {
     if (!self.activeConfig || self.sessionConfigured) return;
     self.sessionConfigured = YES;
+    self.stage = @"配置会话";
     NSString *voice = self.activeConfig.voiceName.length > 0 ? self.activeConfig.voiceName : @"Tina";
     NSInteger sil = MAX(250, MIN(2000, self.activeConfig.silenceMs));
-    NSString *eid = [NSString stringWithFormat:@"evt_%lld", (long long)([[NSDate date] timeIntervalSince1970] * 1000.0)];
-    // Exact official Qwen3.8-Omni-Flash-Realtime session.update schema (defaults: 16kHz PCM in / 24kHz PCM out)
     NSDictionary *payload = @{
-        @"event_id": eid,
         @"type": @"session.update",
         @"session": @{
             @"modalities": @[ @"text", @"audio" ],
@@ -116,7 +134,6 @@
             @"voice": voice,
             @"turn_detection": @{
                 @"type": @"server_vad",
-                @"threshold": @0.5,
                 @"silence_duration_ms": @(sil)
             }
         }
@@ -143,18 +160,30 @@
     });
 }
 
-- (void)reportConnectionError:(NSError *)error response:(NSURLResponse *)response {
+- (void)reportConnectionError:(NSError *)error task:(NSURLSessionTask *)task {
     if (self.intentionalClose) return;
     self.isConnected = NO;
-    // Preserve explicit server JSON error if we already received one before socket close
     if (self.lastServerError.length > 0) {
         [self emitStatus:@"API 报错"];
         return;
     }
+
+    NSURLResponse *response = task.response;
     NSInteger httpCode = 0;
     if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
         httpCode = ((NSHTTPURLResponse *)response).statusCode;
     }
+
+    NSInteger wsCloseCode = 0;
+    NSString *wsCloseReason = @"";
+    if ([task isKindOfClass:[NSURLSessionWebSocketTask class]]) {
+        NSURLSessionWebSocketTask *wt = (NSURLSessionWebSocketTask *)task;
+        wsCloseCode = (NSInteger)wt.closeCode;
+        if (wt.closeReason.length > 0) {
+            wsCloseReason = [[NSString alloc] initWithData:wt.closeReason encoding:NSUTF8StringEncoding] ?: @"";
+        }
+    }
+
     if (httpCode == 401) {
         [self emitStatus:@"密钥错误(401)"];
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 认证失败 HTTP 401：API Key 错误或已失效", self.label]];
@@ -164,13 +193,18 @@
     } else if (httpCode >= 400) {
         [self emitStatus:[NSString stringWithFormat:@"错误(%ld)", (long)httpCode]];
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 握手失败 HTTP %ld: %@", self.label, (long)httpCode, error.localizedDescription ?: @""]];
+    } else if (wsCloseCode > 0) {
+        [self emitStatus:[NSString stringWithFormat:@"断开(%ld)", (long)wsCloseCode]];
+        NSString *tip = wsCloseReason.length > 0
+            ? [NSString stringWithFormat:@"[%@] code=%ld %@", self.stage, (long)wsCloseCode, wsCloseReason]
+            : [NSString stringWithFormat:@"[%@] 服务端关闭 code=%ld", self.stage, (long)wsCloseCode];
+        if (self.onTranscript) self.onTranscript(@"断开", tip);
+        [VBConfig appendLog:[NSString stringWithFormat:@"[%@] %@", self.label, tip]];
     } else {
-        // HTTP 101 means WebSocket handshake succeeded; disconnect happened afterward
         [self emitStatus:@"连接已断开"];
-        if (self.onTranscript && error.localizedDescription.length > 0) {
-            self.onTranscript(@"提示", error.localizedDescription);
-        }
-        [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 连接断开: %@", self.label, error.localizedDescription ?: @"服务端关闭"]];
+        NSString *tip = [NSString stringWithFormat:@"[%@] %@", self.stage, error.localizedDescription ?: @"服务端关闭"];
+        if (self.onTranscript) self.onTranscript(@"提示", tip);
+        [VBConfig appendLog:[NSString stringWithFormat:@"[%@] %@", self.label, tip]];
     }
 }
 
@@ -182,7 +216,7 @@
         __strong VBRealtimeClient *strongSelf = weakSelf;
         if (!strongSelf) return;
         if (error) {
-            [strongSelf reportConnectionError:error response:task.response];
+            [strongSelf reportConnectionError:error task:task];
             return;
         }
         if (message.type == NSURLSessionWebSocketMessageTypeString && message.string.length > 0) {
@@ -206,7 +240,9 @@
         [self sendSessionUpdate];
     } else if ([type isEqualToString:@"session.updated"]) {
         self.isConnected = YES;
+        self.stage = @"已连接";
         [self emitStatus:@"已连接"];
+        [self scheduleKeepAlivePing:self.wsTask];
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 会话配置完成", self.label]];
     } else if ([type isEqualToString:@"input_audio_buffer.speech_started"]) {
         if (self.onSpeechStart) self.onSpeechStart();
@@ -238,8 +274,8 @@
 #pragma mark - NSURLSessionWebSocketDelegate
 
 - (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didOpenWithProtocol:(NSString *)protocol {
+    self.stage = @"等待session.created";
     [self emitStatus:@"初始化会话..."];
-    // Wait for session.created before sending session.update (per Bailian Qwen3.8 spec)
 }
 
 - (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode reason:(NSData *)reason {
@@ -247,17 +283,18 @@
     if (self.intentionalClose) return;
     NSString *r = reason.length > 0 ? [[NSString alloc] initWithData:reason encoding:NSUTF8StringEncoding] : @"";
     if (self.lastServerError.length == 0) {
-        [self emitStatus:@"已断开"];
-        if (r.length > 0 && self.onTranscript) {
-            self.onTranscript(@"断开", r);
-        }
+        [self emitStatus:[NSString stringWithFormat:@"断开(%ld)", (long)closeCode]];
+        NSString *tip = r.length > 0
+            ? [NSString stringWithFormat:@"[%@] code=%ld %@", self.stage, (long)closeCode, r]
+            : [NSString stringWithFormat:@"[%@] code=%ld", self.stage, (long)closeCode];
+        if (self.onTranscript) self.onTranscript(@"断开", tip);
     }
     [VBConfig appendLog:[NSString stringWithFormat:@"[%@] WebSocket 已关闭 code=%ld %@", self.label, (long)closeCode, r ?: @""]];
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     if (error && !self.intentionalClose) {
-        [self reportConnectionError:error response:task.response];
+        [self reportConnectionError:error task:task];
     }
 }
 
