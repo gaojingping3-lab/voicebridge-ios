@@ -1,0 +1,42 @@
+name: Build Rootless DEB
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install prebuilt ldid
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_x86_64" -o "$HOME/bin/ldid"
+          chmod +x "$HOME/bin/ldid"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Clone Theos and install iOS 16.5 SDK
+        run: |
+          git clone --depth=1 --recursive https://github.com/theos/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/sdks"
+          curl -fsSL "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz" | tar -xJ -C "$HOME/theos/sdks"
+
+      - name: Build rootless package
+        env:
+          THEOS: ${{ github.env.HOME }}/theos
+          THEOS_PACKAGE_SCHEME: rootless
+          THEOS_PACKAGE_COMPRESSOR: gzip
+        run: |
+          export THEOS="$HOME/theos"
+          export PATH="$HOME/bin:$THEOS/bin:$PATH"
+          make package FINALPACKAGE=1
+
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicebridge-rootless-deb
+          path: packages/*.deb
