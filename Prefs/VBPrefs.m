@@ -132,8 +132,7 @@ static NSString *VBResolveWritablePath(NSString *fallback) {
         fmt = [[NSDateFormatter alloc] init];
         fmt.dateFormat = @"HH:mm:ss";
     });
-    NSString *line = [NSString stringWithFormat:@"[%@] %@
-", [fmt stringFromDate:[NSDate date]], message];
+    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [fmt stringFromDate:[NSDate date]], message];
     NSString *path = VBResolveWritablePath(kVBLogFilePath);
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
     if (!fh) {
