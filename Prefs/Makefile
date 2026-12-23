@@ -6,7 +6,7 @@ include $(THEOS)/makefiles/common.mk
 BUNDLE_NAME = VoiceBridgePrefs
 
 VoiceBridgePrefs_FILES = VBRootListController.m VBPrefs.m
-VoiceBridgePrefs_FRAMEWORKS = UIKit Foundation
+VoiceBridgePrefs_FRAMEWORKS = UIKit Foundation Network
 VoiceBridgePrefs_PRIVATE_FRAMEWORKS = Preferences
 VoiceBridgePrefs_INSTALL_PATH = /Library/PreferenceBundles
 VoiceBridgePrefs_CFLAGS = -fobjc-arc -I$(CURDIR)

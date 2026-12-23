@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <Network/Network.h>
 #import <Preferences/PSListController.h>
 #import <Preferences/PSSpecifier.h>
 #import "VBPrefs.h"
@@ -7,11 +8,23 @@
 - (void)setValues:(NSArray *)values titles:(NSArray *)titles;
 @end
 
-#pragma mark - Live API Key Verifier
+static NSData *VBVerifierDataFromDispatchData(dispatch_data_t dd) {
+    if (!dd) return nil;
+    NSMutableData *buf = [NSMutableData data];
+    dispatch_data_apply(dd, ^bool(__unused dispatch_data_t region, __unused size_t offset, const void *buffer, size_t size) {
+        if (buffer && size > 0) {
+            [buf appendBytes:buffer length:size];
+        }
+        return true;
+    });
+    return buf;
+}
 
-@interface VBKeyVerifier : NSObject <NSURLSessionWebSocketDelegate>
-@property (nonatomic, strong, nullable) NSURLSession *session;
-@property (nonatomic, strong, nullable) NSURLSessionWebSocketTask *wsTask;
+#pragma mark - Live API Key Verifier (Network.framework WebSocket)
+
+@interface VBKeyVerifier : NSObject
+@property (nonatomic, strong, nullable) nw_connection_t conn;
+@property (nonatomic, strong) dispatch_queue_t netQueue;
 @property (nonatomic, copy, nullable) void (^completion)(BOOL ok, NSString *title, NSString *detail);
 @property (nonatomic, assign) BOOL finished;
 @property (nonatomic, copy) NSString *modelName;
@@ -23,32 +36,37 @@
 
 @implementation VBKeyVerifier
 
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _netQueue = dispatch_queue_create("com.axs.voicebridge.verify", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+
 - (void)finishWithOK:(BOOL)ok title:(NSString *)title detail:(NSString *)detail {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.finished) return;
         self.finished = YES;
-        [self cleanupSession];
+        [self cleanupConn];
         void (^cb)(BOOL, NSString *, NSString *) = self.completion;
         self.completion = nil;
         if (cb) cb(ok, title, detail);
     });
 }
 
-- (void)cleanupSession {
-    if (self.wsTask) {
-        [self.wsTask cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
-        self.wsTask = nil;
-    }
-    if (self.session) {
-        [self.session invalidateAndCancel];
-        self.session = nil;
+- (void)cleanupConn {
+    nw_connection_t old = self.conn;
+    self.conn = nil;
+    if (old) {
+        nw_connection_cancel(old);
     }
 }
 
 - (void)cancel {
     self.finished = YES;
     self.completion = nil;
-    [self cleanupSession];
+    [self cleanupConn];
 }
 
 - (void)verifyConfig:(VBConfig *)config completion:(void (^)(BOOL ok, NSString *title, NSString *detail))completion {
@@ -88,23 +106,42 @@
     }
     self.targetHost = url.host ?: urlStr;
 
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-    [req setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
+    nw_parameters_t params = nw_parameters_create_secure_tcp(NW_PARAMETERS_DEFAULT_CONFIGURATION, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+    nw_protocol_options_t wsOpts = nw_ws_create_options(nw_ws_version_13);
+    nw_ws_options_set_auto_reply_ping(wsOpts, true);
+    nw_ws_options_set_maximum_message_size(wsOpts, 16 * 1024 * 1024);
+
+    NSString *authVal = [NSString stringWithFormat:@"Bearer %@", key];
+    nw_ws_options_add_additional_header(wsOpts, "Authorization", authVal.UTF8String);
     NSString *ws = [config.workspaceId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (ws.length > 0) {
-        [req setValue:ws forHTTPHeaderField:@"X-DashScope-WorkSpace"];
+        nw_ws_options_add_additional_header(wsOpts, "X-DashScope-WorkSpace", ws.UTF8String);
     }
-    req.timeoutInterval = 10.0;
 
-    NSURLSessionConfiguration *sc = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    sc.waitsForConnectivity = NO;
-    sc.timeoutIntervalForRequest = 10.0;
-    self.session = [NSURLSession sessionWithConfiguration:sc delegate:self delegateQueue:nil];
-    self.wsTask = [self.session webSocketTaskWithRequest:req];
-    [self.wsTask resume];
-    [self readFirstMessage];
+    nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(params);
+    nw_protocol_stack_prepend_application_protocol(stack, wsOpts);
+
+    nw_endpoint_t endpoint = nw_endpoint_create_url(urlStr.UTF8String);
+    nw_connection_t conn = nw_connection_create(endpoint, params);
+    self.conn = conn;
+    nw_connection_set_queue(conn, self.netQueue);
 
     __weak VBKeyVerifier *weakSelf = self;
+    nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t state, nw_error_t error) {
+        __strong VBKeyVerifier *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.finished || strongSelf.conn != conn) return;
+        if (state == nw_connection_state_ready) {
+            strongSelf.stage = @"2.握手成功，等待session.created";
+            [strongSelf readNextOnConn:conn];
+        } else if (state == nw_connection_state_failed) {
+            int code = error ? nw_error_get_error_code(error) : 0;
+            NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n错误码：%d（若为 401 请核对密钥，若为 403 请核对余额或空间权限）", strongSelf.stage, strongSelf.targetHost, code];
+            [strongSelf finishWithOK:NO title:@"连接失败" detail:detail];
+        }
+    });
+
+    nw_connection_start(conn);
+
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         __strong VBKeyVerifier *strongSelf = weakSelf;
         if (!strongSelf || strongSelf.finished) return;
@@ -113,19 +150,14 @@
     });
 }
 
-- (void)readFirstMessage {
+- (void)readNextOnConn:(nw_connection_t)conn {
     __weak VBKeyVerifier *weakSelf = self;
-    NSURLSessionWebSocketTask *task = self.wsTask;
-    if (!task) return;
-    [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage * _Nullable message, NSError * _Nullable error) {
+    nw_connection_receive_message(conn, ^(dispatch_data_t content, nw_content_context_t context, bool is_complete, nw_error_t error) {
         __strong VBKeyVerifier *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.finished) return;
-        if (error) {
-            [strongSelf handleNetworkError:error task:task];
-            return;
-        }
-        if (message.type == NSURLSessionWebSocketMessageTypeString && message.string.length > 0) {
-            NSData *data = [message.string dataUsingEncoding:NSUTF8StringEncoding];
+        if (!strongSelf || strongSelf.finished || strongSelf.conn != conn) return;
+
+        if (content) {
+            NSData *data = VBVerifierDataFromDispatchData(content);
             NSDictionary *evt = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
             NSString *type = [evt isKindOfClass:[NSDictionary class]] ? evt[@"type"] : nil;
             if ([type isEqualToString:@"session.created"]) {
@@ -139,12 +171,14 @@
                     }
                 };
                 NSData *ud = [NSJSONSerialization dataWithJSONObject:upd options:0 error:nil];
-                if (ud && strongSelf.wsTask) {
-                    NSString *ut = [[NSString alloc] initWithData:ud encoding:NSUTF8StringEncoding];
-                    NSURLSessionWebSocketMessage *um = [[NSURLSessionWebSocketMessage alloc] initWithString:ut];
-                    [strongSelf.wsTask sendMessage:um completionHandler:^(__unused NSError * _Nullable e) {}];
+                if (ud) {
+                    nw_protocol_metadata_t wsMeta = nw_ws_create_metadata(nw_ws_opcode_text);
+                    nw_content_context_t ctx = nw_content_context_create("ws_text");
+                    nw_content_context_set_metadata_for_protocol(ctx, wsMeta);
+                    dispatch_data_t dd = dispatch_data_create(ud.bytes, ud.length, strongSelf.netQueue, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+                    nw_connection_send(conn, dd, ctx, true, ^(__unused nw_error_t sendErr) {});
                 }
-                [strongSelf readFirstMessage];
+                [strongSelf readNextOnConn:conn];
                 return;
             }
             if ([type isEqualToString:@"session.updated"]) {
@@ -161,58 +195,32 @@
                 return;
             }
         }
-        [strongSelf readFirstMessage];
-    }];
-}
 
-- (void)handleNetworkError:(NSError *)error task:(NSURLSessionTask *)task {
-    NSURLResponse *response = task.response;
-    NSInteger httpCode = 0;
-    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-        httpCode = ((NSHTTPURLResponse *)response).statusCode;
-    }
-    NSInteger wsCode = 0;
-    NSString *wsReason = @"";
-    if ([task isKindOfClass:[NSURLSessionWebSocketTask class]]) {
-        NSURLSessionWebSocketTask *wt = (NSURLSessionWebSocketTask *)task;
-        wsCode = (NSInteger)wt.closeCode;
-        if (wt.closeReason.length > 0) {
-            wsReason = [[NSString alloc] initWithData:wt.closeReason encoding:NSUTF8StringEncoding] ?: @"";
+        if (context) {
+            nw_protocol_metadata_t meta = nw_content_context_copy_protocol_metadata(context, nw_protocol_copy_ws_definition());
+            if (meta && nw_ws_metadata_get_opcode(meta) == nw_ws_opcode_close) {
+                nw_ws_close_code_t cc = nw_ws_metadata_get_close_code(meta);
+                NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n服务端关闭码：%u", strongSelf.stage, strongSelf.targetHost, (unsigned)cc];
+                [strongSelf finishWithOK:NO title:@"服务端关闭连接" detail:detail];
+                return;
+            }
         }
-    }
 
-    if (httpCode == 401) {
-        [self finishWithOK:NO title:@"API Key 错误 (401)" detail:@"阿里云拒绝了该密钥：请确认 API Key 是否正确、是否完整复制，或是否已在控制台被删除/禁用。"];
-    } else if (httpCode == 403) {
-        [self finishWithOK:NO title:@"无权访问 (403)" detail:@"密钥被拒绝访问该实时语音模型：请确认阿里云百炼已开通服务、账户有余额，且业务空间 ID 正确。"];
-    } else if (httpCode == 404) {
-        [self finishWithOK:NO title:@"接口地址不存在 (404)" detail:[NSString stringWithFormat:@"地址 %@ 返回 404，请核对业务空间 ID。", self.targetHost]];
-    } else if (httpCode >= 400) {
-        [self finishWithOK:NO title:[NSString stringWithFormat:@"校验失败 (HTTP %ld)", (long)httpCode] detail:error.localizedDescription ?: @"服务器拒绝握手。"];
-    } else if (wsCode > 0) {
-        NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n关闭码：%ld\n原因：%@", self.stage, self.targetHost, (long)wsCode, wsReason.length > 0 ? wsReason : @"（服务端未附带原因）"];
-        [self finishWithOK:NO title:@"服务端关闭连接" detail:detail];
-    } else {
-        NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\nHTTP：%ld\n错误：%@", self.stage, self.targetHost, (long)httpCode, error.localizedDescription ?: @"未知错误"];
-        [self finishWithOK:NO title:@"连接失败" detail:detail];
-    }
-}
+        if (error) {
+            int code = nw_error_get_error_code(error);
+            NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n错误码：%d", strongSelf.stage, strongSelf.targetHost, code];
+            [strongSelf finishWithOK:NO title:@"连接中断" detail:detail];
+            return;
+        }
 
-- (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didOpenWithProtocol:(NSString *)protocol {
-    self.stage = @"2.握手成功，等待session.created";
-}
+        if (is_complete && !content && !context) {
+            NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n连接被远端关闭", strongSelf.stage, strongSelf.targetHost];
+            [strongSelf finishWithOK:NO title:@"连接关闭" detail:detail];
+            return;
+        }
 
-- (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode reason:(NSData *)reason {
-    if (self.finished) return;
-    NSString *r = reason.length > 0 ? [[NSString alloc] initWithData:reason encoding:NSUTF8StringEncoding] : @"";
-    NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n关闭码：%ld\n原因：%@", self.stage, self.targetHost, (long)closeCode, r.length > 0 ? r : @"（无）"];
-    [self finishWithOK:NO title:@"校验未通过" detail:detail];
-}
-
-- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
-    if (error && !self.finished) {
-        [self handleNetworkError:error task:task];
-    }
+        [strongSelf readNextOnConn:conn];
+    });
 }
 
 @end

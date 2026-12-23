@@ -16,7 +16,7 @@ VoiceBridge_CFLAGS = -fobjc-arc -I$(CURDIR)/Shared -I$(CURDIR)/Engine
 PTRAUTH_FLAG := $(shell clang --target=arm64e-apple-ios15.0 -fno-ptrauth-objc-class-ro -x objective-c -c /dev/null -o /dev/null 2>/dev/null && echo -fno-ptrauth-objc-class-ro)
 VoiceBridge_CFLAGS += $(PTRAUTH_FLAG)
 
-VoiceBridge_FRAMEWORKS = UIKit Foundation AudioToolbox AVFoundation CoreAudio QuartzCore
+VoiceBridge_FRAMEWORKS = UIKit Foundation Network AudioToolbox AVFoundation CoreAudio QuartzCore
 
 SUBPROJECTS += Prefs
 
