@@ -234,6 +234,33 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     });
 }
 
+- (void)sendTextForSpeech:(NSString *)text {
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return;
+    dispatch_async(self.netQueue, ^{
+        if (!self.isConnected || !self.conn) return;
+        long long ts = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+        [self sendJSON:@{
+            @"event_id": [NSString stringWithFormat:@"evt_txt_%lld", ts],
+            @"type": @"conversation.item.create",
+            @"item": @{
+                @"type": @"message",
+                @"role": @"user",
+                @"content": @[
+                    @{
+                        @"type": @"input_text",
+                        @"text": trimmed
+                    }
+                ]
+            }
+        }];
+        [self sendJSON:@{
+            @"event_id": [NSString stringWithFormat:@"evt_rsp_%lld", ts + 1],
+            @"type": @"response.create"
+        }];
+    });
+}
+
 - (void)receiveNextOnConnection:(nw_connection_t)conn {
     __weak VBRealtimeClient *weakSelf = self;
     nw_connection_receive_message(conn, ^(dispatch_data_t content, nw_content_context_t context, bool is_complete, nw_error_t error) {
@@ -317,6 +344,8 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 会话配置完成", self.label]];
     } else if ([type isEqualToString:@"response.created"]) {
         if (self.onResponseStart) self.onResponseStart();
+    } else if ([type isEqualToString:@"response.done"]) {
+        if (self.onResponseDone) self.onResponseDone();
     } else if ([type isEqualToString:@"input_audio_buffer.speech_started"]) {
         if (self.onSpeechStart) self.onSpeechStart();
     } else if ([type isEqualToString:@"response.audio.delta"]) {

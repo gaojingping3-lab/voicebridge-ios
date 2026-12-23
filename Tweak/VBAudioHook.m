@@ -12,7 +12,7 @@
 #import "VBRingBuffer.h"
 #import "VBRealtimeClient.h"
 
-#define kRingCapacity (24000 * 12) // 12 seconds buffer at 24kHz
+#define kRingCapacity (24000 * 15) // 15 seconds buffer at 24kHz
 #define kScratchMax   2048
 #define kMaxCallUnits 8
 
@@ -80,8 +80,12 @@ static UIWindow *gOverlayWin = nil;
 static UIButton *gToggleBtn = nil;
 static UIButton *gModeBtn = nil;
 static UIButton *gReplayBtn = nil;
+static UIButton *gTTSBtn = nil;
 static UILabel *gSubtitleLabel = nil;
 static NSString *gLastStatus = @"就绪";
+static NSString *gPendingTTSText = nil;
+static atomic_bool gPendingTTSAutoArmAtom = false;
+static atomic_bool gTTSBusyAtom = false;
 
 static OSStatus (*gOrigAudioUnitSetProperty)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32) = NULL;
 static OSStatus (*gOrigAudioUnitRender)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *) = NULL;
@@ -194,6 +198,14 @@ static void VBUpdateOverlayUI(void) {
                 gReplayBtn.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.75];
             }
         }
+        if (gTTSBtn) {
+            gTTSBtn.hidden = !on;
+            BOOL busy = atomic_load(&gTTSBusyAtom);
+            [gTTSBtn setTitle:(busy ? @"合成中" : @"打字") forState:UIControlStateNormal];
+            gTTSBtn.backgroundColor = busy
+                ? [UIColor colorWithRed:0.65 green:0.42 blue:0.95 alpha:0.95]
+                : [UIColor colorWithRed:0.42 green:0.36 blue:0.90 alpha:0.92];
+        }
     });
 }
 
@@ -236,6 +248,23 @@ static void VBEnsureClientsConnected(void) {
             gLastClipLen = 0;
             os_unfair_lock_unlock(&gClipLock);
         };
+        gUplinkClient.onResponseDone = ^{
+            BOOL wasAutoArm = atomic_exchange(&gPendingTTSAutoArmAtom, false);
+            atomic_store(&gTTSBusyAtom, false);
+            if (wasAutoArm) {
+                os_unfair_lock_lock(&gClipLock);
+                size_t clipLen = gLastClipLen;
+                os_unfair_lock_unlock(&gClipLock);
+                if (clipLen > 0) {
+                    atomic_store(&gReplayArmedAtom, true);
+                    double sec = (double)clipLen / 24000.0;
+                    VBShowSubtitle(@"已合成", [NSString stringWithFormat:@"%.1fs 就绪，请按住说话", sec]);
+                } else {
+                    VBShowSubtitle(@"提示", @"未收到合成音频，请重试");
+                }
+            }
+            VBUpdateOverlayUI();
+        };
         gUplinkClient.onAudioPCM24k = ^(const int16_t *samples, size_t count) {
             VBRingBufferWrite(&gUpRing, samples, count);
             if (samples && count > 0) {
@@ -254,8 +283,25 @@ static void VBEnsureClientsConnected(void) {
             VBShowSubtitle(role, text);
         };
         gUplinkClient.onStatusChange = ^(NSString *status) {
-            atomic_store(&gUpConnectedAtom, [status isEqualToString:@"已连接"] ? true : false);
+            BOOL connected = [status isEqualToString:@"已连接"];
+            atomic_store(&gUpConnectedAtom, connected);
             gLastStatus = status;
+            if (connected) {
+                NSString *pending = nil;
+                os_unfair_lock_lock(&gStateLock);
+                pending = gPendingTTSText;
+                gPendingTTSText = nil;
+                os_unfair_lock_unlock(&gStateLock);
+                if (pending.length > 0) {
+                    [gUplinkClient sendTextForSpeech:pending];
+                }
+            } else if ([status hasPrefix:@"断开"] || [status hasPrefix:@"连接失败"] || [status hasPrefix:@"API"] || [status isEqualToString:@"已关闭"] || [status isEqualToString:@"已断开"]) {
+                atomic_store(&gTTSBusyAtom, false);
+                atomic_store(&gPendingTTSAutoArmAtom, false);
+                os_unfair_lock_lock(&gStateLock);
+                gPendingTTSText = nil;
+                os_unfair_lock_unlock(&gStateLock);
+            }
             VBUpdateOverlayUI();
         };
     }
@@ -331,6 +377,60 @@ static void VBPromptAPIKeyInApp(void) {
                 VBEnsureClientsConnected();
             } else {
                 VBUpdateOverlayUI();
+            }
+        }]];
+        [vc presentViewController:ac animated:YES completion:nil];
+    });
+}
+
+
+static void VBPromptTTSInApp(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gActiveCallUnit && atomic_load(&gAudioRunningAtom)) {
+            VBShowSubtitle(@"提示", @"通话中无需打字，请在聊天页使用");
+            return;
+        }
+        VBConfig *cur = [VBConfig loadFromDisk];
+        if (cur.apiKey.length == 0) {
+            VBPromptAPIKeyInApp();
+            return;
+        }
+        UIViewController *vc = VBTopPresenterVC();
+        if (!vc) return;
+        NSArray *modeTitles = @[ @"中→英", @"中→日", @"AI变声", @"中⇄英" ];
+        NSString *mName = modeTitles[MAX(0, MIN(3, cur.mode))];
+        NSString *vName = cur.voiceName.length > 0 ? cur.voiceName : @"Tina";
+        NSString *msg = [NSString stringWithFormat:@"模式：%@ · 音色：%@\n合成后自动进入待灌入，直接按住说话发送", mName, vName];
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"文字转语音"
+                                                                    message:msg
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"输入想发出的话...";
+            tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+            tf.returnKeyType = UIReturnKeyDone;
+        }];
+        [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"合成语音" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            NSString *val = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (val.length == 0) return;
+            VBConfig *cfg = [VBConfig loadFromDisk];
+            cfg.enabled = YES;
+            os_unfair_lock_lock(&gStateLock);
+            gConfig = cfg;
+            os_unfair_lock_unlock(&gStateLock);
+            VBSyncAtomicConfig(cfg);
+            atomic_store(&gTTSBusyAtom, true);
+            atomic_store(&gPendingTTSAutoArmAtom, true);
+            atomic_store(&gReplayArmedAtom, false);
+            VBShowSubtitle(@"合成中", val);
+            VBUpdateOverlayUI();
+            if (gUplinkClient && gUplinkClient.isConnected) {
+                [gUplinkClient sendTextForSpeech:val];
+            } else {
+                os_unfair_lock_lock(&gStateLock);
+                gPendingTTSText = val;
+                os_unfair_lock_unlock(&gStateLock);
+                VBEnsureClientsConnected();
             }
         }]];
         [vc presentViewController:ac animated:YES completion:nil];
@@ -671,6 +771,7 @@ static OSStatus VBHookAudioComponentInstanceDispose(AudioComponentInstance inIns
 - (void)toggleEnabled;
 - (void)cycleMode;
 - (void)triggerReplay;
+- (void)promptTTS;
 - (void)handlePan:(UIPanGestureRecognizer *)pan;
 - (void)handleLongPress:(UILongPressGestureRecognizer *)lp;
 @end
@@ -733,6 +834,9 @@ static OSStatus VBHookAudioComponentInstanceDispose(AudioComponentInstance inIns
         VBUpdateOverlayUI();
     }
 }
+- (void)promptTTS {
+    VBPromptTTSInApp();
+}
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
     if (!gOverlayWin) return;
     CGPoint d = [pan translationInView:gOverlayWin.superview];
@@ -763,14 +867,14 @@ static void VBSetupFloatingUI(void) {
         if (!scene) return;
         CGRect bounds = scene.coordinateSpace.bounds;
         UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
-        w.frame = CGRectMake(12.0, 128.0, 200.0, 96.0);
+        w.frame = CGRectMake(12.0, 128.0, 224.0, 96.0);
         w.windowLevel = UIWindowLevelAlert + 55.0;
         w.backgroundColor = UIColor.clearColor;
         w.rootViewController = [[UIViewController alloc] init];
         w.rootViewController.view.backgroundColor = UIColor.clearColor;
 
         UIButton *tBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        tBtn.frame = CGRectMake(0, 0, 168.0, 32.0);
+        tBtn.frame = CGRectMake(0, 0, 220.0, 32.0);
         tBtn.layer.cornerRadius = 16.0;
         tBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
         [tBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
@@ -782,7 +886,7 @@ static void VBSetupFloatingUI(void) {
         [tBtn addGestureRecognizer:lp];
 
         UIButton *mBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        mBtn.frame = CGRectMake(0, 36.0, 76.0, 28.0);
+        mBtn.frame = CGRectMake(0, 36.0, 68.0, 28.0);
         mBtn.layer.cornerRadius = 14.0;
         mBtn.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.85];
         mBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
@@ -790,7 +894,7 @@ static void VBSetupFloatingUI(void) {
         [mBtn addTarget:[VBOverlayHelper shared] action:@selector(cycleMode) forControlEvents:UIControlEventTouchUpInside];
 
         UIButton *rBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        rBtn.frame = CGRectMake(82.0, 36.0, 86.0, 28.0);
+        rBtn.frame = CGRectMake(72.0, 36.0, 88.0, 28.0);
         rBtn.layer.cornerRadius = 14.0;
         rBtn.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.75];
         rBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
@@ -798,7 +902,16 @@ static void VBSetupFloatingUI(void) {
         [rBtn setTitle:@"灌入 (无)" forState:UIControlStateNormal];
         [rBtn addTarget:[VBOverlayHelper shared] action:@selector(triggerReplay) forControlEvents:UIControlEventTouchUpInside];
 
-        UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(0, 68.0, MIN(bounds.size.width - 24.0, 200.0), 26.0)];
+        UIButton *ttsBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        ttsBtn.frame = CGRectMake(164.0, 36.0, 56.0, 28.0);
+        ttsBtn.layer.cornerRadius = 14.0;
+        ttsBtn.backgroundColor = [UIColor colorWithRed:0.42 green:0.36 blue:0.90 alpha:0.92];
+        ttsBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.0];
+        [ttsBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        [ttsBtn setTitle:@"打字" forState:UIControlStateNormal];
+        [ttsBtn addTarget:[VBOverlayHelper shared] action:@selector(promptTTS) forControlEvents:UIControlEventTouchUpInside];
+
+        UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(0, 68.0, MIN(bounds.size.width - 24.0, 220.0), 26.0)];
         sub.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.70];
         sub.layer.cornerRadius = 8.0;
         sub.clipsToBounds = YES;
@@ -810,11 +923,13 @@ static void VBSetupFloatingUI(void) {
         [w.rootViewController.view addSubview:tBtn];
         [w.rootViewController.view addSubview:mBtn];
         [w.rootViewController.view addSubview:rBtn];
+        [w.rootViewController.view addSubview:ttsBtn];
         [w.rootViewController.view addSubview:sub];
         gOverlayWin = w;
         gToggleBtn = tBtn;
         gModeBtn = mBtn;
         gReplayBtn = rBtn;
+        gTTSBtn = ttsBtn;
         gSubtitleLabel = sub;
         VBUpdateOverlayUI();
     });

@@ -12,10 +12,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onStatusChange)(NSString *status);
 @property (nonatomic, copy, nullable) void (^onSpeechStart)(void);
 @property (nonatomic, copy, nullable) void (^onResponseStart)(void);
+@property (nonatomic, copy, nullable) void (^onResponseDone)(void);
 
 - (instancetype)initWithLabel:(NSString *)label;
 - (void)connectWithConfig:(VBConfig *)config instructions:(NSString *)instructions;
 - (void)sendPCM16k:(const int16_t *)samples count:(size_t)count;
+- (void)sendTextForSpeech:(NSString *)text;
 - (void)disconnect;
 
 @end
