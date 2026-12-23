@@ -30,6 +30,9 @@ static NSData *VBVerifierDataFromDispatchData(dispatch_data_t dd) {
 @property (nonatomic, copy) NSString *modelName;
 @property (nonatomic, copy) NSString *stage;
 @property (nonatomic, copy) NSString *targetHost;
+@property (nonatomic, copy, nullable) NSString *lastRawMsg;
+@property (nonatomic, assign) int lastSendErrCode;
+@property (nonatomic, assign) NSInteger msgCount;
 - (void)verifyConfig:(VBConfig *)config completion:(void (^)(BOOL ok, NSString *title, NSString *detail))completion;
 - (void)cancel;
 @end
@@ -74,6 +77,9 @@ static NSData *VBVerifierDataFromDispatchData(dispatch_data_t dd) {
     self.completion = completion;
     self.modelName = config.modelName.length > 0 ? config.modelName : @"qwen3.8-omni-flash-realtime";
     self.stage = @"1.握手阶段";
+    self.lastRawMsg = nil;
+    self.lastSendErrCode = 0;
+    self.msgCount = 0;
 
     NSString *key = [config.apiKey stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (key.length == 0) {
@@ -113,10 +119,6 @@ static NSData *VBVerifierDataFromDispatchData(dispatch_data_t dd) {
 
     NSString *authVal = [NSString stringWithFormat:@"Bearer %@", key];
     nw_ws_options_add_additional_header(wsOpts, "Authorization", authVal.UTF8String);
-    NSString *ws = [config.workspaceId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (ws.length > 0) {
-        nw_ws_options_add_additional_header(wsOpts, "X-DashScope-WorkSpace", ws.UTF8String);
-    }
 
     nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(params);
     nw_protocol_stack_prepend_application_protocol(stack, wsOpts);
@@ -156,18 +158,51 @@ static NSData *VBVerifierDataFromDispatchData(dispatch_data_t dd) {
         __strong VBKeyVerifier *strongSelf = weakSelf;
         if (!strongSelf || strongSelf.finished || strongSelf.conn != conn) return;
 
-        if (content) {
-            NSData *data = VBVerifierDataFromDispatchData(content);
-            NSDictionary *evt = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-            NSString *type = [evt isKindOfClass:[NSDictionary class]] ? evt[@"type"] : nil;
+        NSData *rawData = content ? VBVerifierDataFromDispatchData(content) : nil;
+        NSString *rawText = rawData.length > 0 ? [[NSString alloc] initWithData:rawData encoding:NSUTF8StringEncoding] : nil;
+
+        if (rawText.length > 0) {
+            strongSelf.msgCount += 1;
+            NSString *brief = rawText.length > 220 ? [rawText substringToIndex:220] : rawText;
+            strongSelf.lastRawMsg = brief;
+            [VBConfig appendLog:[NSString stringWithFormat:@"[校验收包#%ld] %@", (long)strongSelf.msgCount, brief]];
+
+            NSDictionary *evt = [NSJSONSerialization JSONObjectWithData:rawData options:0 error:nil];
+            NSString *type = ([evt isKindOfClass:[NSDictionary class]] && [evt[@"type"] isKindOfClass:[NSString class]]) ? evt[@"type"] : @"";
             if ([type isEqualToString:@"session.created"]) {
                 strongSelf.stage = @"3.已收session.created，等待session.updated";
+                NSString *evtId = [NSString stringWithFormat:@"event_%lld", (long long)([[NSDate date] timeIntervalSince1970] * 1000.0)];
                 NSDictionary *upd = @{
+                    @"event_id": evtId,
                     @"type": @"session.update",
                     @"session": @{
                         @"modalities": @[ @"text", @"audio" ],
-                        @"voice": @"Tina",
-                        @"turn_detection": @{ @"type": @"server_vad", @"silence_duration_ms": @550 }
+                        @"instructions": @"You are a helpful assistant.",
+                        @"turn_detection": @{
+                            @"type": @"server_vad",
+                            @"threshold": @0.5,
+                            @"prefix_padding_ms": @500,
+                            @"silence_duration_ms": @800
+                        },
+                        @"audio": @{
+                            @"input": @{
+                                @"format": @{
+                                    @"type": @"pcm",
+                                    @"sample_rate": @16000,
+                                    @"sample_format": @"s16le",
+                                    @"channels": @1,
+                                    @"packing": @"interleaved",
+                                    @"channel_layout": @"mono"
+                                }
+                            },
+                            @"output": @{
+                                @"voice": @"Tina",
+                                @"format": @{
+                                    @"type": @"pcm",
+                                    @"sample_rate": @24000
+                                }
+                            }
+                        }
                     }
                 };
                 NSData *ud = [NSJSONSerialization dataWithJSONObject:upd options:0 error:nil];
@@ -175,8 +210,13 @@ static NSData *VBVerifierDataFromDispatchData(dispatch_data_t dd) {
                     nw_protocol_metadata_t wsMeta = nw_ws_create_metadata(nw_ws_opcode_text);
                     nw_content_context_t ctx = nw_content_context_create("ws_text");
                     nw_content_context_set_metadata_for_protocol(ctx, wsMeta);
-                    dispatch_data_t dd = dispatch_data_create(ud.bytes, ud.length, strongSelf.netQueue, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-                    nw_connection_send(conn, dd, ctx, true, ^(__unused nw_error_t sendErr) {});
+                    dispatch_data_t dd = dispatch_data_create(ud.bytes, ud.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+                    nw_connection_send(conn, dd, ctx, true, ^(nw_error_t sendErr) {
+                        if (sendErr) {
+                            strongSelf.lastSendErrCode = nw_error_get_error_code(sendErr);
+                            [VBConfig appendLog:[NSString stringWithFormat:@"[校验发包失败] err=%d", strongSelf.lastSendErrCode]];
+                        }
+                    });
                 }
                 [strongSelf readNextOnConn:conn];
                 return;
@@ -186,10 +226,10 @@ static NSData *VBVerifierDataFromDispatchData(dispatch_data_t dd) {
                 [strongSelf finishWithOK:YES title:@"校验通过" detail:msg];
                 return;
             }
-            if ([type isEqualToString:@"error"]) {
-                NSDictionary *errObj = evt[@"error"];
+            if ([type isEqualToString:@"error"] || ([evt isKindOfClass:[NSDictionary class]] && (evt[@"error"] != nil || (type.length == 0 && evt[@"message"] != nil)))) {
+                NSDictionary *errObj = [evt[@"error"] isKindOfClass:[NSDictionary class]] ? evt[@"error"] : evt;
                 NSString *code = [errObj isKindOfClass:[NSDictionary class]] ? (errObj[@"code"] ?: @"") : @"";
-                NSString *emsg = [errObj isKindOfClass:[NSDictionary class]] ? (errObj[@"message"] ?: @"服务端返回错误") : @"服务端返回错误";
+                NSString *emsg = [errObj isKindOfClass:[NSDictionary class]] ? (errObj[@"message"] ?: brief) : brief;
                 NSString *detail = [NSString stringWithFormat:@"阶段：%@\n错误%@：%@", strongSelf.stage, code.length > 0 ? [NSString stringWithFormat:@" (%@)", code] : @"", emsg];
                 [strongSelf finishWithOK:NO title:@"密钥或服务异常" detail:detail];
                 return;
@@ -200,7 +240,17 @@ static NSData *VBVerifierDataFromDispatchData(dispatch_data_t dd) {
             nw_protocol_metadata_t meta = nw_content_context_copy_protocol_metadata(context, nw_protocol_copy_ws_definition());
             if (meta && nw_ws_metadata_get_opcode(meta) == nw_ws_opcode_close) {
                 nw_ws_close_code_t cc = nw_ws_metadata_get_close_code(meta);
-                NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n服务端关闭码：%u", strongSelf.stage, strongSelf.targetHost, (unsigned)cc];
+                NSString *reason = @"";
+                if (rawData.length > 2) {
+                    NSData *rData = [rawData subdataWithRange:NSMakeRange(2, rawData.length - 2)];
+                    reason = [[NSString alloc] initWithData:rData encoding:NSUTF8StringEncoding] ?: @"";
+                }
+                NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n关闭码：%u%@\n末包：%@",
+                                    strongSelf.stage,
+                                    strongSelf.targetHost,
+                                    (unsigned)cc,
+                                    reason.length > 0 ? [NSString stringWithFormat:@"\n原因：%@", reason] : @"",
+                                    strongSelf.lastRawMsg ?: @"无"];
                 [strongSelf finishWithOK:NO title:@"服务端关闭连接" detail:detail];
                 return;
             }
@@ -208,13 +258,23 @@ static NSData *VBVerifierDataFromDispatchData(dispatch_data_t dd) {
 
         if (error) {
             int code = nw_error_get_error_code(error);
-            NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n错误码：%d", strongSelf.stage, strongSelf.targetHost, code];
+            NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n错误码：%d（发包：%d，收包数：%ld）\n末包：%@",
+                                strongSelf.stage,
+                                strongSelf.targetHost,
+                                code,
+                                strongSelf.lastSendErrCode,
+                                (long)strongSelf.msgCount,
+                                strongSelf.lastRawMsg ?: @"无"];
             [strongSelf finishWithOK:NO title:@"连接中断" detail:detail];
             return;
         }
 
         if (is_complete && !content && !context) {
-            NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n连接被远端关闭", strongSelf.stage, strongSelf.targetHost];
+            NSString *detail = [NSString stringWithFormat:@"阶段：%@\n地址：%@\n连接被远端关闭（收包数：%ld）\n末包：%@",
+                                strongSelf.stage,
+                                strongSelf.targetHost,
+                                (long)strongSelf.msgCount,
+                                strongSelf.lastRawMsg ?: @"无"];
             [strongSelf finishWithOK:NO title:@"连接关闭" detail:detail];
             return;
         }

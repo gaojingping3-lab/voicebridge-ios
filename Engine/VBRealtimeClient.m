@@ -12,6 +12,8 @@
 @property (nonatomic, assign) BOOL sessionConfigured;
 @property (nonatomic, assign) BOOL intentionalClose;
 @property (nonatomic, copy, nullable) NSString *lastServerError;
+@property (nonatomic, copy, nullable) NSString *lastRawMsg;
+@property (nonatomic, assign) int lastSendErrCode;
 @property (nonatomic, copy) NSString *stage;
 @end
 
@@ -59,6 +61,8 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
 
     self.intentionalClose = NO;
     self.lastServerError = nil;
+    self.lastRawMsg = nil;
+    self.lastSendErrCode = 0;
     self.activeConfig = config;
     self.activeInstructions = instructions ?: @"";
     self.sessionConfigured = NO;
@@ -72,7 +76,6 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         return;
     }
 
-    // Use Network.framework WebSocket (no buggy permessage-deflate compression extension!)
     nw_parameters_t params = nw_parameters_create_secure_tcp(NW_PARAMETERS_DEFAULT_CONFIGURATION, NW_PARAMETERS_DEFAULT_CONFIGURATION);
     nw_protocol_options_t wsOpts = nw_ws_create_options(nw_ws_version_13);
     nw_ws_options_set_auto_reply_ping(wsOpts, true);
@@ -80,10 +83,6 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
 
     NSString *authVal = [NSString stringWithFormat:@"Bearer %@", key];
     nw_ws_options_add_additional_header(wsOpts, "Authorization", authVal.UTF8String);
-    NSString *ws = [config.workspaceId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (ws.length > 0) {
-        nw_ws_options_add_additional_header(wsOpts, "X-DashScope-WorkSpace", ws.UTF8String);
-    }
 
     nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(params);
     nw_protocol_stack_prepend_application_protocol(stack, wsOpts);
@@ -161,8 +160,15 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     nw_protocol_metadata_t wsMeta = nw_ws_create_metadata(nw_ws_opcode_text);
     nw_content_context_t ctx = nw_content_context_create("ws_text");
     nw_content_context_set_metadata_for_protocol(ctx, wsMeta);
-    dispatch_data_t dd = dispatch_data_create(data.bytes, data.length, self.netQueue, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    nw_connection_send(conn, dd, ctx, true, ^(__unused nw_error_t sendErr) {
+    dispatch_data_t dd = dispatch_data_create(data.bytes, data.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    __weak VBRealtimeClient *weakSelf = self;
+    nw_connection_send(conn, dd, ctx, true, ^(nw_error_t sendErr) {
+        if (sendErr) {
+            __strong VBRealtimeClient *strongSelf = weakSelf;
+            int sc = nw_error_get_error_code(sendErr);
+            if (strongSelf) strongSelf.lastSendErrCode = sc;
+            [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 发送帧失败 err=%d", strongSelf.label ?: @"VB", sc]];
+        }
     });
 }
 
@@ -172,15 +178,37 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     self.stage = @"配置会话";
     NSString *voice = self.activeConfig.voiceName.length > 0 ? self.activeConfig.voiceName : @"Tina";
     NSInteger sil = MAX(250, MIN(2000, self.activeConfig.silenceMs));
+    NSString *evtId = [NSString stringWithFormat:@"event_%lld", (long long)([[NSDate date] timeIntervalSince1970] * 1000.0)];
     NSDictionary *payload = @{
+        @"event_id": evtId,
         @"type": @"session.update",
         @"session": @{
             @"modalities": @[ @"text", @"audio" ],
             @"instructions": self.activeInstructions ?: @"",
-            @"voice": voice,
             @"turn_detection": @{
                 @"type": @"server_vad",
+                @"threshold": @0.5,
+                @"prefix_padding_ms": @500,
                 @"silence_duration_ms": @(sil)
+            },
+            @"audio": @{
+                @"input": @{
+                    @"format": @{
+                        @"type": @"pcm",
+                        @"sample_rate": @16000,
+                        @"sample_format": @"s16le",
+                        @"channels": @1,
+                        @"packing": @"interleaved",
+                        @"channel_layout": @"mono"
+                    }
+                },
+                @"output": @{
+                    @"voice": voice,
+                    @"format": @{
+                        @"type": @"pcm",
+                        @"sample_rate": @24000
+                    }
+                }
             }
         }
     };
@@ -212,13 +240,11 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         __strong VBRealtimeClient *strongSelf = weakSelf;
         if (!strongSelf || strongSelf.conn != conn || strongSelf.intentionalClose) return;
 
-        if (content) {
-            NSData *data = VBDataFromDispatchData(content);
-            if (data.length > 0) {
-                NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-                if (text.length > 0) {
-                    [strongSelf handleEventString:text];
-                }
+        NSData *rawData = content ? VBDataFromDispatchData(content) : nil;
+        if (rawData.length > 0) {
+            NSString *text = [[NSString alloc] initWithData:rawData encoding:NSUTF8StringEncoding];
+            if (text.length > 0) {
+                [strongSelf handleEventString:text];
             }
         }
 
@@ -226,13 +252,19 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
             nw_protocol_metadata_t meta = nw_content_context_copy_protocol_metadata(context, nw_protocol_copy_ws_definition());
             if (meta && nw_ws_metadata_get_opcode(meta) == nw_ws_opcode_close) {
                 nw_ws_close_code_t cc = nw_ws_metadata_get_close_code(meta);
+                NSString *reason = @"";
+                if (rawData.length > 2) {
+                    NSData *rData = [rawData subdataWithRange:NSMakeRange(2, rawData.length - 2)];
+                    reason = [[NSString alloc] initWithData:rData encoding:NSUTF8StringEncoding] ?: @"";
+                }
                 strongSelf.isConnected = NO;
                 if (strongSelf.lastServerError.length == 0) {
                     [strongSelf emitStatus:[NSString stringWithFormat:@"断开(%u)", (unsigned)cc]];
                     if (strongSelf.onTranscript) {
-                        strongSelf.onTranscript(@"断开", [NSString stringWithFormat:@"[%@] close=%u", strongSelf.stage, (unsigned)cc]);
+                        strongSelf.onTranscript(@"断开", [NSString stringWithFormat:@"[%@] close=%u %@", strongSelf.stage, (unsigned)cc, reason]);
                     }
                 }
+                [VBConfig appendLog:[NSString stringWithFormat:@"[%@] WS关闭 [%@] code=%u reason=%@", strongSelf.label, strongSelf.stage, (unsigned)cc, reason]];
                 return;
             }
         }
@@ -243,9 +275,10 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
             if (strongSelf.lastServerError.length == 0) {
                 [strongSelf emitStatus:[NSString stringWithFormat:@"断开(%d)", code]];
                 if (strongSelf.onTranscript) {
-                    strongSelf.onTranscript(@"提示", [NSString stringWithFormat:@"[%@] err=%d", strongSelf.stage, code]);
+                    strongSelf.onTranscript(@"提示", [NSString stringWithFormat:@"[%@] err=%d send=%d", strongSelf.stage, code, strongSelf.lastSendErrCode]);
                 }
             }
+            [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 接收中断 [%@] err=%d send=%d last=%@", strongSelf.label, strongSelf.stage, code, strongSelf.lastSendErrCode, strongSelf.lastRawMsg ?: @""]];
             return;
         }
 
@@ -265,9 +298,14 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     NSData *data = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
     if (!data) return;
     NSDictionary *evt = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if (![evt isKindOfClass:[NSDictionary class]]) return;
-    NSString *type = evt[@"type"];
-    if (![type isKindOfClass:[NSString class]]) return;
+    if (![evt isKindOfClass:[NSDictionary class]]) {
+        self.lastRawMsg = jsonStr.length > 200 ? [jsonStr substringToIndex:200] : jsonStr;
+        return;
+    }
+    NSString *type = [evt[@"type"] isKindOfClass:[NSString class]] ? evt[@"type"] : @"";
+    if (![type isEqualToString:@"response.audio.delta"]) {
+        self.lastRawMsg = jsonStr.length > 200 ? [jsonStr substringToIndex:200] : jsonStr;
+    }
 
     if ([type isEqualToString:@"session.created"]) {
         [self sendSessionUpdate];
@@ -292,9 +330,9 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         if ([text isKindOfClass:[NSString class]] && text.length > 0 && self.onTranscript) {
             self.onTranscript(self.label, text);
         }
-    } else if ([type isEqualToString:@"error"]) {
-        NSDictionary *errObj = evt[@"error"];
-        NSString *msg = [errObj isKindOfClass:[NSDictionary class]] ? (errObj[@"message"] ?: @"未知错误") : @"错误";
+    } else if ([type isEqualToString:@"error"] || evt[@"error"] != nil || (type.length == 0 && evt[@"message"] != nil)) {
+        NSDictionary *errObj = [evt[@"error"] isKindOfClass:[NSDictionary class]] ? evt[@"error"] : evt;
+        NSString *msg = errObj[@"message"] ?: jsonStr;
         self.lastServerError = msg;
         [self emitStatus:@"API 报错"];
         if (self.onTranscript) {
