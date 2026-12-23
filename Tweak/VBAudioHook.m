@@ -13,7 +13,26 @@
 #import "VBRealtimeClient.h"
 
 #define kRingCapacity (24000 * 12) // 12 seconds buffer at 24kHz
-#define kScratchMax   4096
+#define kScratchMax   2048
+#define kMaxCallUnits 8
+
+typedef struct {
+    AudioUnit unit;
+    BOOL isCallUnit;
+    AURenderCallback origRenderProc;
+    void *origRenderRefCon;
+    double inRate;
+    UInt32 inChannels;
+    BOOL inIsFloat;
+    BOOL inIsNonInterleaved;
+    double outRate;
+    UInt32 outChannels;
+    BOOL outIsFloat;
+    BOOL outIsNonInterleaved;
+} VBCallUnitSlot;
+
+static VBCallUnitSlot gSlots[kMaxCallUnits];
+static os_unfair_lock gSlotLock = OS_UNFAIR_LOCK_INIT;
 
 static VBConfig *gConfig = nil;
 static os_unfair_lock gStateLock = OS_UNFAIR_LOCK_INIT;
@@ -35,20 +54,16 @@ static VBRingBuffer gUpRing;
 static int16_t gDownStorage[kRingCapacity];
 static VBRingBuffer gDownRing;
 
-// Format tracking for the active VoiceProcessingIO / RemoteIO unit
-static double gInRate = 16000.0;
-static UInt32 gInChannels = 1;
-static BOOL gInIsFloat = NO;
-static BOOL gInIsNonInterleaved = NO;
+// Static scratch buffers to keep CoreAudio real-time thread stacks tiny
+static float gUpMonoScratch[kScratchMax];
+static int16_t gUp16kScratch[kScratchMax];
+static int16_t gUp24kScratch[kScratchMax];
+static float gDownMonoScratch[kScratchMax];
+static int16_t gDown16kScratch[kScratchMax];
+static int16_t gDown24kScratch[kScratchMax];
 
-static double gOutRate = 16000.0;
-static UInt32 gOutChannels = 1;
-static BOOL gOutIsFloat = NO;
-static BOOL gOutIsNonInterleaved = NO;
-
-static AudioUnit gActiveUnit = NULL;
-static AURenderCallback gOrigRenderProc = NULL;
-static void *gOrigRenderRefCon = NULL;
+static AudioUnit gActiveCallUnit = NULL;
+static BOOL gLoggedAudioUnit = NO;
 
 // Floating pill & live subtitle UI
 static UIWindow *gOverlayWin = nil;
@@ -56,12 +71,65 @@ static UIButton *gToggleBtn = nil;
 static UIButton *gModeBtn = nil;
 static UILabel *gSubtitleLabel = nil;
 static NSString *gLastStatus = @"就绪";
-static BOOL gLoggedAudioUnit = NO;
 
 static OSStatus (*gOrigAudioUnitSetProperty)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32) = NULL;
 static OSStatus (*gOrigAudioUnitRender)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *) = NULL;
 static OSStatus (*gOrigAudioOutputUnitStart)(AudioUnit) = NULL;
 static OSStatus (*gOrigAudioOutputUnitStop)(AudioUnit) = NULL;
+static OSStatus (*gOrigAudioComponentInstanceDispose)(AudioComponentInstance) = NULL;
+
+static BOOL VBIsVoiceProcessingUnit(AudioUnit unit) {
+    if (!unit) return NO;
+    AudioComponent comp = AudioComponentInstanceGetComponent(unit);
+    if (!comp) return NO;
+    AudioComponentDescription desc;
+    memset(&desc, 0, sizeof(desc));
+    if (AudioComponentGetDescription(comp, &desc) != noErr) return NO;
+    return (desc.componentType == kAudioUnitType_Output &&
+            desc.componentSubType == kAudioUnitSubType_VoiceProcessingIO);
+}
+
+static VBCallUnitSlot *VBFindOrCreateSlotLocked(AudioUnit unit, BOOL createIfMissing) {
+    if (!unit) return NULL;
+    int emptyIdx = -1;
+    for (int i = 0; i < kMaxCallUnits; i++) {
+        if (gSlots[i].unit == unit) {
+            return &gSlots[i];
+        }
+        if (emptyIdx < 0 && gSlots[i].unit == NULL) {
+            emptyIdx = i;
+        }
+    }
+    if (!createIfMissing || emptyIdx < 0) return NULL;
+    VBCallUnitSlot *s = &gSlots[emptyIdx];
+    memset(s, 0, sizeof(*s));
+    s->unit = unit;
+    s->isCallUnit = VBIsVoiceProcessingUnit(unit);
+    s->inRate = 16000.0;
+    s->inChannels = 1;
+    s->outRate = 16000.0;
+    s->outChannels = 1;
+    return s;
+}
+
+static UIViewController *VBTopPresenterVC(void) {
+    UIWindow *hostWin = nil;
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)sc;
+        for (UIWindow *w in ws.windows) {
+            if (w == gOverlayWin || w.hidden || w.rootViewController == nil) continue;
+            if (w.isKeyWindow) { hostWin = w; break; }
+            if (!hostWin) hostWin = w;
+        }
+        if (hostWin) break;
+    }
+    UIViewController *vc = hostWin.rootViewController;
+    while (vc.presentedViewController) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
 
 static void VBSyncAtomicConfig(VBConfig *cfg) {
     if (!cfg) return;
@@ -180,23 +248,71 @@ static void VBReloadConfig(void) {
     } else if ([gLastStatus isEqualToString:@"未填 API Key"]) {
         gLastStatus = @"就绪";
     }
-    if (gActiveUnit) {
+    if (gActiveCallUnit) {
         VBEnsureClientsConnected();
     } else {
         VBUpdateOverlayUI();
     }
 }
 
-static void VBReadMono16kFromABL(AudioBufferList *ioData, UInt32 inNumberFrames, double srcRate, BOOL isFloat, BOOL nonInterleaved, UInt32 channels, int16_t *out16k, size_t *outCount) {
+static void VBPromptAPIKeyInApp(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = VBTopPresenterVC();
+        if (!vc) return;
+        VBConfig *cur = [VBConfig loadFromDisk];
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"快速填入 API Key"
+                                                                    message:@"粘贴阿里云百炼 sk- 开头密钥（长按悬浮球可随时修改）"
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.text = cur.apiKey ?: @"";
+            tf.placeholder = @"sk-...";
+            tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+            tf.autocorrectionType = UITextAutocorrectionTypeNo;
+            tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        }];
+        [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"保存并启用" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+            NSString *val = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            VBConfig *cfg = [VBConfig loadFromDisk];
+            cfg.apiKey = val ?: @"";
+            if (cfg.apiKey.length > 0) cfg.enabled = YES;
+            os_unfair_lock_lock(&gStateLock);
+            gConfig = cfg;
+            os_unfair_lock_unlock(&gStateLock);
+            [cfg saveToDiskAndNotify:YES];
+            VBSyncAtomicConfig(cfg);
+            gLastStatus = (cfg.apiKey.length > 0) ? @"就绪" : @"未填 API Key";
+            if (gActiveCallUnit && cfg.enabled && cfg.apiKey.length > 0) {
+                VBEnsureClientsConnected();
+            } else {
+                VBUpdateOverlayUI();
+            }
+        }]];
+        [vc presentViewController:ac animated:YES completion:nil];
+    });
+}
+
+static UInt32 VBSafeFrameCount(AudioBufferList *ioData, UInt32 inNumberFrames, BOOL isFloat, BOOL nonInterleaved, UInt32 channels) {
+    if (!ioData || ioData->mNumberBuffers == 0 || inNumberFrames == 0) return 0;
+    UInt32 ch = MAX(1, channels);
+    UInt32 bytesPerSample = isFloat ? sizeof(float) : sizeof(int16_t);
+    UInt32 bytesPerFrame = nonInterleaved ? bytesPerSample : (bytesPerSample * ch);
+    if (bytesPerFrame == 0) return 0;
+    UInt32 bufBytes = ioData->mBuffers[0].mDataByteSize;
+    UInt32 maxByBuf = bufBytes / bytesPerFrame;
+    UInt32 frames = MIN(inNumberFrames, maxByBuf);
+    return MIN(frames, (UInt32)kScratchMax);
+}
+
+static void VBReadMono16kFromABL(AudioBufferList *ioData, UInt32 inNumberFrames, double srcRate, BOOL isFloat, BOOL nonInterleaved, UInt32 channels, float *mono, int16_t *out16k, size_t *outCount) {
     if (!ioData || ioData->mNumberBuffers == 0 || inNumberFrames == 0 || srcRate < 4000.0) {
         *outCount = 0;
         return;
     }
-    float mono[kScratchMax];
-    UInt32 frames = MIN(inNumberFrames, (UInt32)kScratchMax);
-    UInt32 ch = MAX(1, channels);
+    UInt32 frames = VBSafeFrameCount(ioData, inNumberFrames, isFloat, nonInterleaved, channels);
     void *p0 = ioData->mBuffers[0].mData;
-    if (!p0) { *outCount = 0; return; }
+    if (!p0 || frames == 0) { *outCount = 0; return; }
+    UInt32 ch = MAX(1, channels);
 
     if (nonInterleaved || ch == 1) {
         if (isFloat) {
@@ -232,12 +348,12 @@ static void VBReadMono16kFromABL(AudioBufferList *ioData, UInt32 inNumberFrames,
     *outCount = dstN;
 }
 
-static void VBMixOrReplace24kToABL(VBRingBuffer *rb, AudioBufferList *ioData, UInt32 inNumberFrames, double dstRate, BOOL isFloat, BOOL nonInterleaved, UInt32 channels, BOOL replaceOriginal, float origGain) {
+static void VBMixOrReplace24kToABL(VBRingBuffer *rb, AudioBufferList *ioData, UInt32 inNumberFrames, double dstRate, BOOL isFloat, BOOL nonInterleaved, UInt32 channels, BOOL replaceOriginal, float origGain, int16_t *src24) {
     if (!ioData || ioData->mNumberBuffers == 0 || inNumberFrames == 0 || dstRate < 4000.0) return;
-    UInt32 frames = MIN(inNumberFrames, (UInt32)kScratchMax);
+    UInt32 frames = VBSafeFrameCount(ioData, inNumberFrames, isFloat, nonInterleaved, channels);
+    if (frames == 0) return;
     size_t need24k = (size_t)ceil((double)frames * 24000.0 / dstRate);
     if (need24k > kScratchMax) need24k = kScratchMax;
-    int16_t src24[kScratchMax];
     size_t got = VBRingBufferRead(rb, src24, need24k);
 
     UInt32 ch = MAX(1, channels);
@@ -252,9 +368,10 @@ static void VBMixOrReplace24kToABL(VBRingBuffer *rb, AudioBufferList *ioData, UI
             ai = a + (b - a) * frac;
         }
         if (nonInterleaved) {
+            UInt32 bytesPerSample = isFloat ? sizeof(float) : sizeof(int16_t);
             for (UInt32 c = 0; c < ioData->mNumberBuffers; c++) {
                 void *p = ioData->mBuffers[c].mData;
-                if (!p) continue;
+                if (!p || (i + 1) * bytesPerSample > ioData->mBuffers[c].mDataByteSize) continue;
                 if (isFloat) {
                     float *f = (float *)p;
                     f[i] = replaceOriginal ? ai : (f[i] * origGain + ai);
@@ -283,82 +400,154 @@ static void VBMixOrReplace24kToABL(VBRingBuffer *rb, AudioBufferList *ioData, UI
     }
 }
 
-// Directly intercept AudioUnitRender on bus 1 (real mic pull) so Douyin Lite genuinely receives AI PCM
+// Directly intercept AudioUnitRender on bus 1 (real mic pull of a CALL AudioUnit ONLY)
 static OSStatus VBHookAudioUnitRender(AudioUnit inUnit, AudioUnitRenderActionFlags *ioActionFlags, const AudioTimeStamp *inTimeStamp, UInt32 inOutputBusNumber, UInt32 inNumberFrames, AudioBufferList *ioData) {
     OSStatus err = gOrigAudioUnitRender(inUnit, ioActionFlags, inTimeStamp, inOutputBusNumber, inNumberFrames, ioData);
-    if (err != noErr || inUnit != gActiveUnit || inOutputBusNumber != 1 || !ioData || ioData->mNumberBuffers == 0) {
+    if (err != noErr || inOutputBusNumber != 1 || !ioData || ioData->mNumberBuffers == 0) {
         return err;
     }
     if (!atomic_load(&gEnabledAtom)) {
         return err;
     }
 
-    // 1. Send real microphone audio to AI uplink (skip while speaker plays downlink AI audio to prevent echo loop)
+    double inRate = 16000.0;
+    UInt32 inCh = 1;
+    BOOL inFloat = NO, inNI = NO, isCall = NO;
+    os_unfair_lock_lock(&gSlotLock);
+    VBCallUnitSlot *slot = VBFindOrCreateSlotLocked(inUnit, NO);
+    if (slot && slot->isCallUnit) {
+        isCall = YES;
+        inRate = slot->inRate;
+        inCh = slot->inChannels;
+        inFloat = slot->inIsFloat;
+        inNI = slot->inIsNonInterleaved;
+    }
+    os_unfair_lock_unlock(&gSlotLock);
+    if (!isCall) return err;
+
     BOOL duck = (atomic_load(&gDuckAtom) && VBRingBufferAvailable(&gDownRing) > 240);
     if (!duck && atomic_load(&gUpConnectedAtom) && gUplinkClient) {
-        int16_t pcm16k[kScratchMax];
         size_t count = 0;
-        VBReadMono16kFromABL(ioData, inNumberFrames, gInRate, gInIsFloat, gInIsNonInterleaved, gInChannels, pcm16k, &count);
+        VBReadMono16kFromABL(ioData, inNumberFrames, inRate, inFloat, inNI, inCh, gUpMonoScratch, gUp16kScratch, &count);
         if (count > 0) {
-            [gUplinkClient sendPCM16k:pcm16k count:count];
+            [gUplinkClient sendPCM16k:gUp16kScratch count:count];
         }
     }
 
-    // 2. Replace outgoing uplink buffer with AI translated/voice-changed audio (zero raw Chinese leakage when muted)
     BOOL muteOrig = atomic_load(&gMuteOrigAtom);
-    VBMixOrReplace24kToABL(&gUpRing, ioData, inNumberFrames, gInRate, gInIsFloat, gInIsNonInterleaved, gInChannels, muteOrig, muteOrig ? 0.0f : 1.0f);
+    VBMixOrReplace24kToABL(&gUpRing, ioData, inNumberFrames, inRate, inFloat, inNI, inCh, muteOrig, muteOrig ? 0.0f : 1.0f, gUp24kScratch);
     return err;
 }
 
-// Hooked SPEAKER render callback (intercepts downlink voice from peer for bilingual mode)
+// Hooked SPEAKER render callback ONLY for verified CALL AudioUnits (never touches video playback!)
 static OSStatus VBRenderCallback(void *inRefCon, AudioUnitRenderActionFlags *ioActionFlags, const AudioTimeStamp *inTimeStamp, UInt32 inBusNumber, UInt32 inNumberFrames, AudioBufferList *ioData) {
+    AudioUnit unit = (AudioUnit)inRefCon;
+    AURenderCallback origProc = NULL;
+    void *origRef = NULL;
+    double outRate = 16000.0;
+    UInt32 outCh = 1;
+    BOOL outFloat = NO, outNI = NO;
+
+    os_unfair_lock_lock(&gSlotLock);
+    VBCallUnitSlot *slot = VBFindOrCreateSlotLocked(unit, NO);
+    if (slot) {
+        origProc = slot->origRenderProc;
+        origRef = slot->origRenderRefCon;
+        outRate = slot->outRate;
+        outCh = slot->outChannels;
+        outFloat = slot->outIsFloat;
+        outNI = slot->outIsNonInterleaved;
+    }
+    os_unfair_lock_unlock(&gSlotLock);
+
     OSStatus err = noErr;
-    if (gOrigRenderProc) {
-        err = gOrigRenderProc(gOrigRenderRefCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
+    if (origProc) {
+        err = origProc(origRef, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
     }
     if (!atomic_load(&gEnabledAtom) || !ioData || ioData->mNumberBuffers == 0) return err;
 
     if (atomic_load(&gModeAtom) == VBModeBilingualZhEn && atomic_load(&gDownConnectedAtom) && gDownlinkClient) {
-        int16_t pcm16k[kScratchMax];
         size_t count = 0;
-        VBReadMono16kFromABL(ioData, inNumberFrames, gOutRate, gOutIsFloat, gOutIsNonInterleaved, gOutChannels, pcm16k, &count);
+        VBReadMono16kFromABL(ioData, inNumberFrames, outRate, outFloat, outNI, outCh, gDownMonoScratch, gDown16kScratch, &count);
         if (count > 0) {
-            [gDownlinkClient sendPCM16k:pcm16k count:count];
+            [gDownlinkClient sendPCM16k:gDown16kScratch count:count];
         }
         float origGain = (float)atomic_load(&gOrigDownGainMilli) / 1000.0f;
-        VBMixOrReplace24kToABL(&gDownRing, ioData, inNumberFrames, gOutRate, gOutIsFloat, gOutIsNonInterleaved, gOutChannels, NO, origGain);
+        VBMixOrReplace24kToABL(&gDownRing, ioData, inNumberFrames, outRate, outFloat, outNI, outCh, NO, origGain, gDown24kScratch);
     }
     return err;
 }
 
 static OSStatus VBHookAudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID inID, AudioUnitScope inScope, AudioUnitElement inElement, const void *inData, UInt32 inDataSize) {
-    if (inData && inID == kAudioUnitProperty_StreamFormat && inDataSize >= sizeof(AudioStreamBasicDescription)) {
+    if (inID == kAudioOutputUnitProperty_EnableIO && inElement == 1 && inScope == kAudioUnitScope_Input && inData && inDataSize >= sizeof(UInt32)) {
+        UInt32 enable = *(const UInt32 *)inData;
+        if (enable != 0) {
+            os_unfair_lock_lock(&gSlotLock);
+            VBCallUnitSlot *s = VBFindOrCreateSlotLocked(inUnit, YES);
+            if (s) s->isCallUnit = YES;
+            os_unfair_lock_unlock(&gSlotLock);
+        }
+    } else if (inData && inID == kAudioUnitProperty_StreamFormat && inDataSize >= sizeof(AudioStreamBasicDescription)) {
         const AudioStreamBasicDescription *asbd = (const AudioStreamBasicDescription *)inData;
-        if (inElement == 1 && inScope == kAudioUnitScope_Output) {
-            gInRate = asbd->mSampleRate;
-            gInChannels = asbd->mChannelsPerFrame;
-            gInIsFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
-            gInIsNonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
-        } else if (inElement == 0 && inScope == kAudioUnitScope_Input) {
-            gOutRate = asbd->mSampleRate;
-            gOutChannels = asbd->mChannelsPerFrame;
-            gOutIsFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
-            gOutIsNonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+        os_unfair_lock_lock(&gSlotLock);
+        VBCallUnitSlot *s = VBFindOrCreateSlotLocked(inUnit, VBIsVoiceProcessingUnit(inUnit));
+        if (s) {
+            if (inElement == 1 && inScope == kAudioUnitScope_Output) {
+                s->inRate = asbd->mSampleRate;
+                s->inChannels = asbd->mChannelsPerFrame;
+                s->inIsFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+                s->inIsNonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+            } else if (inElement == 0 && inScope == kAudioUnitScope_Input) {
+                s->outRate = asbd->mSampleRate;
+                s->outChannels = asbd->mChannelsPerFrame;
+                s->outIsFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+                s->outIsNonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+            }
         }
+        os_unfair_lock_unlock(&gSlotLock);
     } else if (inData && inID == kAudioOutputUnitProperty_SetInputCallback && inDataSize >= sizeof(AURenderCallbackStruct)) {
-        // Record the active call AudioUnit without altering its input callback (AudioUnitRender is hooked directly)
-        gActiveUnit = inUnit;
-        if (!gLoggedAudioUnit) {
-            gLoggedAudioUnit = YES;
-            [VBConfig appendLog:[NSString stringWithFormat:@"捕获通话 AudioUnit (in=%.0fHz ch=%u float=%d ni=%d out=%.0fHz)", gInRate, (unsigned)gInChannels, gInIsFloat ? 1 : 0, gInIsNonInterleaved ? 1 : 0, gOutRate]];
-        }
-    } else if (inData && inID == kAudioUnitProperty_SetRenderCallback && inElement == 0 && inDataSize >= sizeof(AURenderCallbackStruct)) {
         const AURenderCallbackStruct *cb = (const AURenderCallbackStruct *)inData;
-        if (cb->inputProc && cb->inputProc != VBRenderCallback) {
-            gActiveUnit = inUnit;
-            gOrigRenderProc = cb->inputProc;
-            gOrigRenderRefCon = cb->inputProcRefCon;
-            AURenderCallbackStruct hooked = { VBRenderCallback, NULL };
+        double inRate = 16000.0, outRate = 16000.0;
+        UInt32 inCh = 1;
+        BOOL inF = NO, inNI = NO;
+        os_unfair_lock_lock(&gSlotLock);
+        VBCallUnitSlot *s = VBFindOrCreateSlotLocked(inUnit, cb->inputProc != NULL);
+        if (s) {
+            s->isCallUnit = (cb->inputProc != NULL);
+            inRate = s->inRate;
+            outRate = s->outRate;
+            inCh = s->inChannels;
+            inF = s->inIsFloat;
+            inNI = s->inIsNonInterleaved;
+        }
+        os_unfair_lock_unlock(&gSlotLock);
+        if (cb->inputProc != NULL) {
+            gActiveCallUnit = inUnit;
+            if (!gLoggedAudioUnit) {
+                gLoggedAudioUnit = YES;
+                [VBConfig appendLog:[NSString stringWithFormat:@"捕获通话 AudioUnit (in=%.0fHz ch=%u float=%d ni=%d out=%.0fHz)", inRate, (unsigned)inCh, inF ? 1 : 0, inNI ? 1 : 0, outRate]];
+            }
+        }
+    } else if (inID == kAudioUnitProperty_SetRenderCallback && inElement == 0 && inData && inDataSize >= sizeof(AURenderCallbackStruct)) {
+        const AURenderCallbackStruct *cb = (const AURenderCallbackStruct *)inData;
+        // CRITICAL: Only hook render callback on verified CALL AudioUnits (never touch Douyin short-video players!)
+        BOOL shouldHook = NO;
+        os_unfair_lock_lock(&gSlotLock);
+        VBCallUnitSlot *s = VBFindOrCreateSlotLocked(inUnit, VBIsVoiceProcessingUnit(inUnit));
+        if (s && s->isCallUnit) {
+            if (cb->inputProc == NULL) {
+                s->origRenderProc = NULL;
+                s->origRenderRefCon = NULL;
+            } else if (cb->inputProc != VBRenderCallback) {
+                s->origRenderProc = cb->inputProc;
+                s->origRenderRefCon = cb->inputProcRefCon;
+                shouldHook = YES;
+            }
+        }
+        os_unfair_lock_unlock(&gSlotLock);
+        if (shouldHook) {
+            gActiveCallUnit = inUnit;
+            AURenderCallbackStruct hooked = { VBRenderCallback, (void *)inUnit };
             return gOrigAudioUnitSetProperty(inUnit, inID, inScope, inElement, &hooked, sizeof(hooked));
         }
     }
@@ -366,7 +555,14 @@ static OSStatus VBHookAudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID
 }
 
 static OSStatus VBHookAudioOutputUnitStart(AudioUnit ci) {
-    if (ci == gActiveUnit) {
+    BOOL isCall = NO;
+    os_unfair_lock_lock(&gSlotLock);
+    VBCallUnitSlot *s = VBFindOrCreateSlotLocked(ci, NO);
+    if (s && s->isCallUnit) isCall = YES;
+    os_unfair_lock_unlock(&gSlotLock);
+
+    if (isCall) {
+        gActiveCallUnit = ci;
         VBReloadConfig();
         if (atomic_load(&gEnabledAtom)) {
             VBEnsureClientsConnected();
@@ -376,7 +572,7 @@ static OSStatus VBHookAudioOutputUnitStart(AudioUnit ci) {
 }
 
 static OSStatus VBHookAudioOutputUnitStop(AudioUnit ci) {
-    if (ci == gActiveUnit) {
+    if (ci == gActiveCallUnit) {
         atomic_store(&gUpConnectedAtom, false);
         atomic_store(&gDownConnectedAtom, false);
         [gUplinkClient disconnect];
@@ -387,11 +583,33 @@ static OSStatus VBHookAudioOutputUnitStop(AudioUnit ci) {
     return gOrigAudioOutputUnitStop(ci);
 }
 
+static OSStatus VBHookAudioComponentInstanceDispose(AudioComponentInstance inInstance) {
+    if (inInstance) {
+        os_unfair_lock_lock(&gSlotLock);
+        for (int i = 0; i < kMaxCallUnits; i++) {
+            if (gSlots[i].unit == (AudioUnit)inInstance) {
+                memset(&gSlots[i], 0, sizeof(gSlots[i]));
+                break;
+            }
+        }
+        os_unfair_lock_unlock(&gSlotLock);
+        if ((AudioUnit)inInstance == gActiveCallUnit) {
+            gActiveCallUnit = NULL;
+            atomic_store(&gUpConnectedAtom, false);
+            atomic_store(&gDownConnectedAtom, false);
+            [gUplinkClient disconnect];
+            [gDownlinkClient disconnect];
+        }
+    }
+    return gOrigAudioComponentInstanceDispose(inInstance);
+}
+
 @interface VBOverlayHelper : NSObject
 + (instancetype)shared;
 - (void)toggleEnabled;
 - (void)cycleMode;
 - (void)handlePan:(UIPanGestureRecognizer *)pan;
+- (void)handleLongPress:(UILongPressGestureRecognizer *)lp;
 @end
 
 @implementation VBOverlayHelper
@@ -403,6 +621,13 @@ static OSStatus VBHookAudioOutputUnitStop(AudioUnit ci) {
 }
 - (void)toggleEnabled {
     VBConfig *fresh = [VBConfig loadFromDisk];
+    if (fresh.apiKey.length == 0) {
+        os_unfair_lock_lock(&gStateLock);
+        gConfig = fresh;
+        os_unfair_lock_unlock(&gStateLock);
+        VBPromptAPIKeyInApp();
+        return;
+    }
     fresh.enabled = !fresh.enabled;
     os_unfair_lock_lock(&gStateLock);
     gConfig = fresh;
@@ -428,6 +653,11 @@ static OSStatus VBHookAudioOutputUnitStop(AudioUnit ci) {
     f.origin.x = MAX(8.0, MIN(s.size.width - f.size.width - 8.0, f.origin.x + d.x));
     f.origin.y = MAX(54.0, MIN(s.size.height - f.size.height - 40.0, f.origin.y + d.y));
     gOverlayWin.frame = f;
+}
+- (void)handleLongPress:(UILongPressGestureRecognizer *)lp {
+    if (lp.state == UIGestureRecognizerStateBegan) {
+        VBPromptAPIKeyInApp();
+    }
 }
 @end
 
@@ -458,6 +688,9 @@ static void VBSetupFloatingUI(void) {
         [tBtn addTarget:[VBOverlayHelper shared] action:@selector(toggleEnabled) forControlEvents:UIControlEventTouchUpInside];
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[VBOverlayHelper shared] action:@selector(handlePan:)];
         [tBtn addGestureRecognizer:pan];
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:[VBOverlayHelper shared] action:@selector(handleLongPress:)];
+        lp.minimumPressDuration = 0.6;
+        [tBtn addGestureRecognizer:lp];
 
         UIButton *mBtn = [UIButton buttonWithType:UIButtonTypeCustom];
         mBtn.frame = CGRectMake(0, 36.0, 76.0, 28.0);
@@ -490,6 +723,7 @@ static void VBSetupFloatingUI(void) {
 __attribute__((constructor))
 static void VBInit(void) {
     @autoreleasepool {
+        memset(gSlots, 0, sizeof(gSlots));
         VBRingBufferInit(&gUpRing, gUpStorage, kRingCapacity);
         VBRingBufferInit(&gDownRing, gDownStorage, kRingCapacity);
         gConfig = [VBConfig loadFromDisk];
@@ -499,6 +733,7 @@ static void VBInit(void) {
         MSHookFunction((void *)AudioUnitRender, (void *)VBHookAudioUnitRender, (void **)&gOrigAudioUnitRender);
         MSHookFunction((void *)AudioOutputUnitStart, (void *)VBHookAudioOutputUnitStart, (void **)&gOrigAudioOutputUnitStart);
         MSHookFunction((void *)AudioOutputUnitStop, (void *)VBHookAudioOutputUnitStop, (void **)&gOrigAudioOutputUnitStop);
+        MSHookFunction((void *)AudioComponentInstanceDispose, (void *)VBHookAudioComponentInstanceDispose, (void **)&gOrigAudioComponentInstanceDispose);
 
         int tok = 0;
         notify_register_dispatch([kVBPrefsChangedNotification UTF8String], &tok, dispatch_get_main_queue(), ^(__unused int t) {

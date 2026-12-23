@@ -9,35 +9,83 @@ NSString * const kVBLogFilePath = @"/var/mobile/Library/Preferences/VoiceBridge/
 static CFStringRef const kVBPrefsDomain = CFSTR("com.axs.voicebridge");
 static CFStringRef const kVBPrefsConfigKey = CFSTR("config");
 
-static NSString *VBResolveJBRoot(NSString *path) {
-    static const char *(*jbroot_fn)(const char *) = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        void *handle = dlopen("/usr/lib/libroothide.dylib", RTLD_LAZY);
-        if (!handle) {
-            handle = dlopen("@rpath/libroothide.dylib", RTLD_LAZY);
-        }
-        if (handle) {
-            jbroot_fn = (const char *(*)(const char *))dlsym(handle, "jbroot");
-        }
-    });
-    if (jbroot_fn) {
-        const char *resolved = jbroot_fn(path.UTF8String);
-        if (resolved && resolved[0] != '\0') {
-            return [NSString stringWithUTF8String:resolved];
+static NSString *VBExtractJBRootFromImagePath(void) {
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    if (dladdr((const void *)&VBExtractJBRootFromImagePath, &info) != 0 && info.dli_fname != NULL) {
+        NSString *imgPath = [NSString stringWithUTF8String:info.dli_fname];
+        NSArray<NSString *> *markers = @[ @"/Library/", @"/usr/lib/" ];
+        for (NSString *m in markers) {
+            NSRange r = [imgPath rangeOfString:m];
+            if (r.location != NSNotFound && r.location > 0) {
+                return [imgPath substringToIndex:r.location];
+            }
         }
     }
-    if ([[NSFileManager defaultManager] fileExistsAtPath:@"/var/jb"]) {
-        if ([path hasPrefix:@"/"]) {
-            return [@"/var/jb" stringByAppendingString:path];
-        }
-        return [@"/var/jb/" stringByAppendingString:path];
-    }
-    return path;
+    return @"";
 }
 
-static NSString *VBPrefsPlistPath(void) {
-    return VBResolveJBRoot(kVBConfigFilePath);
+static NSString *VBDetectJBRootPrefix(void) {
+    static NSString *cachedPrefix = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        // 1. Derive directly from our own loaded binary path via dladdr (100% reliable on RootHide!)
+        NSString *fromDladdr = VBExtractJBRootFromImagePath();
+        if (fromDladdr.length > 0) {
+            cachedPrefix = fromDladdr;
+            return;
+        }
+        // 2. Fallback: look up jbroot symbol in global symbol table or libroothide.dylib
+        const char *(*jbroot_fn)(const char *) = (const char *(*)(const char *))dlsym(RTLD_DEFAULT, "jbroot");
+        if (!jbroot_fn) {
+            void *handle = dlopen("/usr/lib/libroothide.dylib", RTLD_LAZY);
+            if (!handle) handle = dlopen("@rpath/libroothide.dylib", RTLD_LAZY);
+            if (handle) jbroot_fn = (const char *(*)(const char *))dlsym(handle, "jbroot");
+        }
+        if (jbroot_fn) {
+            const char *resolved = jbroot_fn("/");
+            if (resolved && resolved[0] != '\0') {
+                NSString *s = [NSString stringWithUTF8String:resolved];
+                while (s.length > 1 && [s hasSuffix:@"/"]) {
+                    s = [s substringToIndex:s.length - 1];
+                }
+                if (![s isEqualToString:@"/"]) {
+                    cachedPrefix = s;
+                    return;
+                }
+            }
+        }
+        // 3. Fallback: standard rootless /var/jb
+        if ([[NSFileManager defaultManager] fileExistsAtPath:@"/var/jb"]) {
+            cachedPrefix = @"/var/jb";
+            return;
+        }
+        cachedPrefix = @"";
+    });
+    return cachedPrefix ?: @"";
+}
+
+static NSString *VBResolveJBRoot(NSString *path) {
+    NSString *prefix = VBDetectJBRootPrefix();
+    if (prefix.length == 0) return path;
+    if ([path hasPrefix:@"/"]) {
+        return [prefix stringByAppendingString:path];
+    }
+    return [NSString stringWithFormat:@"%@/%@", prefix, path];
+}
+
+static NSArray<NSString *> *VBCandidatePlistPaths(void) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    NSString *jbPrefs = VBResolveJBRoot(kVBConfigFilePath);
+    NSString *jbTmp = VBResolveJBRoot(@"/var/tmp/com.axs.voicebridge.plist");
+    NSString *localApp = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/com.axs.voicebridge.plist"];
+    NSArray<NSString *> *raw = @[ jbPrefs, jbTmp, kVBConfigFilePath, localApp ];
+    for (NSString *p in raw) {
+        if (p.length > 0 && ![paths containsObject:p]) {
+            [paths addObject:p];
+        }
+    }
+    return paths;
 }
 
 static NSString *VBDiagnosticLogPath(void) {
@@ -55,6 +103,10 @@ static void VBEnsureParentDir(NSString *filePath) {
 }
 
 @implementation VBConfig
+
++ (NSString *)resolvedJBRootPrefix {
+    return VBDetectJBRootPrefix();
+}
 
 + (instancetype)defaultConfig {
     VBConfig *cfg = [[VBConfig alloc] init];
@@ -116,48 +168,63 @@ static void VBEnsureParentDir(NSString *filePath) {
 + (instancetype)loadFromDisk {
     VBConfig *cfg = [VBConfig defaultConfig];
 
-    // 1. RootHide jbroot plist (proven cross-process storage on iOS 17 RootHide)
-    NSDictionary *plistDict = [NSDictionary dictionaryWithContentsOfFile:VBPrefsPlistPath()];
-
-    // 2. CFPreferences via cfprefsd XPC (fallback & sync layer for sandboxed processes)
-    CFPreferencesAppSynchronize(kVBPrefsDomain);
-    id cfObj = CFBridgingRelease(CFPreferencesCopyAppValue(kVBPrefsConfigKey, kVBPrefsDomain));
-    NSDictionary *cfDict = [cfObj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)cfObj : nil;
-
-    NSDictionary *chosen = nil;
-    if (plistDict && cfDict) {
-        double tPlist = [plistDict[@"updatedAt"] doubleValue];
-        double tCF = [cfDict[@"updatedAt"] doubleValue];
-        chosen = (tCF > tPlist) ? cfDict : plistDict;
-    } else if (plistDict) {
-        chosen = plistDict;
-    } else if (cfDict) {
-        chosen = cfDict;
+    NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+    for (NSString *path in VBCandidatePlistPaths()) {
+        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
+        if ([d isKindOfClass:[NSDictionary class]] && d.count > 0) {
+            [candidates addObject:d];
+        }
     }
 
-    if (chosen) {
-        [cfg applyDictionary:chosen];
+    CFPreferencesAppSynchronize(kVBPrefsDomain);
+    id cfObj = CFBridgingRelease(CFPreferencesCopyAppValue(kVBPrefsConfigKey, kVBPrefsDomain));
+    if ([cfObj isKindOfClass:[NSDictionary class]] && ((NSDictionary *)cfObj).count > 0) {
+        [candidates addObject:(NSDictionary *)cfObj];
+    }
+
+    NSDictionary *best = nil;
+    double bestTime = -1.0;
+    for (NSDictionary *d in candidates) {
+        double t = [d[@"updatedAt"] doubleValue];
+        if (!best || t > bestTime) {
+            best = d;
+            bestTime = t;
+        }
+    }
+    if (best) {
+        [cfg applyDictionary:best];
+    }
+    // If newest record somehow lacks apiKey (e.g. toggled before sync), preserve non-empty apiKey from any readable store
+    if (cfg.apiKey.length == 0) {
+        for (NSDictionary *d in candidates) {
+            NSString *k = d[@"apiKey"];
+            if ([k isKindOfClass:[NSString class]] && k.length > 0) {
+                cfg.apiKey = k;
+                break;
+            }
+        }
     }
     return cfg;
 }
 
 - (BOOL)saveToDiskAndNotify:(BOOL)notify {
     NSDictionary *dict = [self toDictionary];
+    BOOL anyOk = NO;
 
-    // 1. Write to jbroot plist with 0644 permissions
-    NSString *path = VBPrefsPlistPath();
-    VBEnsureParentDir(path);
-    BOOL plistOk = [dict writeToFile:path atomically:YES];
-    if (plistOk) {
-        chmod(path.UTF8String, 0644);
+    for (NSString *path in VBCandidatePlistPaths()) {
+        VBEnsureParentDir(path);
+        if ([dict writeToFile:path atomically:YES]) {
+            chmod(path.UTF8String, 0644);
+            anyOk = YES;
+        }
     }
 
-    // 2. Mirror to CFPreferences (cfprefsd XPC)
     CFPreferencesSetAppValue(kVBPrefsConfigKey, (__bridge CFPropertyListRef)dict, kVBPrefsDomain);
-    BOOL cfOk = CFPreferencesAppSynchronize(kVBPrefsDomain) ? YES : NO;
+    if (CFPreferencesAppSynchronize(kVBPrefsDomain)) {
+        anyOk = YES;
+    }
 
-    BOOL ok = (plistOk || cfOk);
-    if (ok && notify) {
+    if (anyOk && notify) {
         CFNotificationCenterPostNotification(
             CFNotificationCenterGetDarwinNotifyCenter(),
             (__bridge CFStringRef)kVBPrefsChangedNotification,
@@ -166,7 +233,7 @@ static void VBEnsureParentDir(NSString *filePath) {
             true
         );
     }
-    return ok;
+    return anyOk;
 }
 
 - (NSString *)resolvedWebSocketURL {
