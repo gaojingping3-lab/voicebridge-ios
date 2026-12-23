@@ -221,7 +221,7 @@
         }
     } else if ([type isEqualToString:@"error"]) {
         NSDictionary *errObj = evt[@"error"];
-        NSString *msg = [errObj isKindOfClass:[NSictionary class]] ? (errObj[@"message"] ?: @"未知错误") : @"错误";
+        NSString *msg = [errObj isKindOfClass:[NSDictionary class]] ? (errObj[@"message"] ?: @"未知错误") : @"错误";
         [self emitStatus:@"API 报错"];
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 服务端错误: %@", self.label, msg]];
     }
