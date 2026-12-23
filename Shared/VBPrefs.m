@@ -1,12 +1,57 @@
 #import "VBPrefs.h"
-#import <notify.h>
+#import <dlfcn.h>
+#import <sys/stat.h>
 
 NSString * const kVBPrefsChangedNotification = @"com.axs.voicebridge.prefschanged";
-NSString * const kVBConfigFilePath = @"/var/mobile/Library/Preferences/com.axs.voicebridge.json";
-NSString * const kVBLogFilePath = @"/var/mobile/Library/Preferences/com.axs.voicebridge.log";
+NSString * const kVBConfigFilePath = @"/var/mobile/Library/Preferences/com.axs.voicebridge.plist";
+NSString * const kVBLogFilePath = @"/var/mobile/Library/Preferences/VoiceBridge/diagnostic.log";
 
-static NSString *VBResolveWritablePath(NSString *fallback) {
-    return fallback;
+static CFStringRef const kVBPrefsDomain = CFSTR("com.axs.voicebridge");
+static CFStringRef const kVBPrefsConfigKey = CFSTR("config");
+
+static NSString *VBResolveJBRoot(NSString *path) {
+    static const char *(*jbroot_fn)(const char *) = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *handle = dlopen("/usr/lib/libroothide.dylib", RTLD_LAZY);
+        if (!handle) {
+            handle = dlopen("@rpath/libroothide.dylib", RTLD_LAZY);
+        }
+        if (handle) {
+            jbroot_fn = (const char *(*)(const char *))dlsym(handle, "jbroot");
+        }
+    });
+    if (jbroot_fn) {
+        const char *resolved = jbroot_fn(path.UTF8String);
+        if (resolved && resolved[0] != '\0') {
+            return [NSString stringWithUTF8String:resolved];
+        }
+    }
+    if ([[NSFileManager defaultManager] fileExistsAtPath:@"/var/jb"]) {
+        if ([path hasPrefix:@"/"]) {
+            return [@"/var/jb" stringByAppendingString:path];
+        }
+        return [@"/var/jb/" stringByAppendingString:path];
+    }
+    return path;
+}
+
+static NSString *VBPrefsPlistPath(void) {
+    return VBResolveJBRoot(kVBConfigFilePath);
+}
+
+static NSString *VBDiagnosticLogPath(void) {
+    return VBResolveJBRoot(kVBLogFilePath);
+}
+
+static void VBEnsureParentDir(NSString *filePath) {
+    NSString *dir = [filePath stringByDeletingLastPathComponent];
+    if (dir.length == 0) return;
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES
+                                               attributes:@{NSFilePosixPermissions: @(0755)}
+                                                    error:nil];
+    chmod(dir.UTF8String, 0755);
 }
 
 @implementation VBConfig
@@ -44,18 +89,19 @@ static NSString *VBResolveWritablePath(NSString *fallback) {
         @"modelName": self.modelName ?: @"qwen3.8-omni-flash-realtime",
         @"voiceName": self.voiceName ?: @"Tina",
         @"customWssUrl": self.customWssUrl ?: @"",
+        @"updatedAt": @([[NSDate date] timeIntervalSince1970]),
     };
 }
 
 - (void)applyDictionary:(NSDictionary *)d {
     if (![d isKindOfClass:[NSDictionary class]]) return;
-    if (d[@"enabled"]) self.enabled = [d[@"enabled"] boolValue];
-    if (d[@"showFloatingPill"]) self.showFloatingPill = [d[@"showFloatingPill"] boolValue];
-    if (d[@"duckMicDuringPlayback"]) self.duckMicDuringPlayback = [d[@"duckMicDuringPlayback"] boolValue];
-    if (d[@"muteOriginalUplink"]) self.muteOriginalUplink = [d[@"muteOriginalUplink"] boolValue];
-    if (d[@"originalDownlinkMix"]) self.originalDownlinkMix = [d[@"originalDownlinkMix"] floatValue];
-    if (d[@"mode"]) self.mode = [d[@"mode"] integerValue];
-    if (d[@"silenceMs"]) {
+    if (d[@"enabled"] != nil) self.enabled = [d[@"enabled"] boolValue];
+    if (d[@"showFloatingPill"] != nil) self.showFloatingPill = [d[@"showFloatingPill"] boolValue];
+    if (d[@"duckMicDuringPlayback"] != nil) self.duckMicDuringPlayback = [d[@"duckMicDuringPlayback"] boolValue];
+    if (d[@"muteOriginalUplink"] != nil) self.muteOriginalUplink = [d[@"muteOriginalUplink"] boolValue];
+    if (d[@"originalDownlinkMix"] != nil) self.originalDownlinkMix = [d[@"originalDownlinkMix"] floatValue];
+    if (d[@"mode"] != nil) self.mode = [d[@"mode"] integerValue];
+    if (d[@"silenceMs"] != nil) {
         NSInteger s = [d[@"silenceMs"] integerValue];
         self.silenceMs = MAX(250, MIN(2000, s));
     }
@@ -69,28 +115,58 @@ static NSString *VBResolveWritablePath(NSString *fallback) {
 
 + (instancetype)loadFromDisk {
     VBConfig *cfg = [VBConfig defaultConfig];
-    NSString *path = VBResolveWritablePath(kVBConfigFilePath);
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (data.length > 0) {
-        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if ([obj isKindOfClass:[NSDictionary class]]) {
-            [cfg applyDictionary:(NSDictionary *)obj];
-        }
+
+    // 1. RootHide jbroot plist (proven cross-process storage on iOS 17 RootHide)
+    NSDictionary *plistDict = [NSDictionary dictionaryWithContentsOfFile:VBPrefsPlistPath()];
+
+    // 2. CFPreferences via cfprefsd XPC (fallback & sync layer for sandboxed processes)
+    CFPreferencesAppSynchronize(kVBPrefsDomain);
+    id cfObj = CFBridgingRelease(CFPreferencesCopyAppValue(kVBPrefsConfigKey, kVBPrefsDomain));
+    NSDictionary *cfDict = [cfObj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)cfObj : nil;
+
+    NSDictionary *chosen = nil;
+    if (plistDict && cfDict) {
+        double tPlist = [plistDict[@"updatedAt"] doubleValue];
+        double tCF = [cfDict[@"updatedAt"] doubleValue];
+        chosen = (tCF > tPlist) ? cfDict : plistDict;
+    } else if (plistDict) {
+        chosen = plistDict;
+    } else if (cfDict) {
+        chosen = cfDict;
+    }
+
+    if (chosen) {
+        [cfg applyDictionary:chosen];
     }
     return cfg;
 }
 
-- (void)saveToDiskAndNotify:(BOOL)notify {
-    NSString *path = VBResolveWritablePath(kVBConfigFilePath);
-    NSString *dir = [path stringByDeletingLastPathComponent];
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSData *data = [NSJSONSerialization dataWithJSONObject:[self toDictionary] options:NSJSONWritingPrettyPrinted error:nil];
-    if (data) {
-        [data writeToFile:path atomically:YES];
+- (BOOL)saveToDiskAndNotify:(BOOL)notify {
+    NSDictionary *dict = [self toDictionary];
+
+    // 1. Write to jbroot plist with 0644 permissions
+    NSString *path = VBPrefsPlistPath();
+    VBEnsureParentDir(path);
+    BOOL plistOk = [dict writeToFile:path atomically:YES];
+    if (plistOk) {
+        chmod(path.UTF8String, 0644);
     }
-    if (notify) {
-        notify_post([kVBPrefsChangedNotification UTF8String]);
+
+    // 2. Mirror to CFPreferences (cfprefsd XPC)
+    CFPreferencesSetAppValue(kVBPrefsConfigKey, (__bridge CFPropertyListRef)dict, kVBPrefsDomain);
+    BOOL cfOk = CFPreferencesAppSynchronize(kVBPrefsDomain) ? YES : NO;
+
+    BOOL ok = (plistOk || cfOk);
+    if (ok && notify) {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge CFStringRef)kVBPrefsChangedNotification,
+            NULL,
+            NULL,
+            true
+        );
     }
+    return ok;
 }
 
 - (NSString *)resolvedWebSocketURL {
@@ -133,22 +209,20 @@ static NSString *VBResolveWritablePath(NSString *fallback) {
         fmt.dateFormat = @"HH:mm:ss";
     });
     NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [fmt stringFromDate:[NSDate date]], message];
-    NSString *path = VBResolveWritablePath(kVBLogFilePath);
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (!fh) {
-        [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        return;
+    NSString *path = VBDiagnosticLogPath();
+    VBEnsureParentDir(path);
+    NSString *existing = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    NSString *combined = [existing stringByAppendingString:line];
+    if (combined.length > 16384) {
+        combined = [combined substringFromIndex:(combined.length - 12288)];
     }
-    @try {
-        [fh seekToEndOfFile];
-        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-        [fh closeFile];
-    } @catch (__unused NSException *e) {
+    if ([combined writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+        chmod(path.UTF8String, 0644);
     }
 }
 
 + (NSString *)readRecentLog {
-    NSString *path = VBResolveWritablePath(kVBLogFilePath);
+    NSString *path = VBDiagnosticLogPath();
     NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
     if (!txt.length) return @"暂无日志";
     if (txt.length > 4000) {
@@ -158,8 +232,8 @@ static NSString *VBResolveWritablePath(NSString *fallback) {
 }
 
 + (void)clearLog {
-    NSString *path = VBResolveWritablePath(kVBLogFilePath);
-    [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString *path = VBDiagnosticLogPath();
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
 }
 
 @end

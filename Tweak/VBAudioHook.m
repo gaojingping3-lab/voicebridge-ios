@@ -80,7 +80,13 @@ static void VBUpdateOverlayUI(void) {
         if (!gOverlayWin || !gConfig) return;
         gOverlayWin.hidden = !gConfig.showFloatingPill;
         BOOL on = gConfig.enabled;
-        NSString *t = on ? [NSString stringWithFormat:@"同传开 · %@", gLastStatus] : @"同传关";
+        NSString *statusText = gLastStatus ?: @"就绪";
+        if (gConfig.apiKey.length == 0) {
+            statusText = @"未填 API Key";
+        } else if ([statusText isEqualToString:@"未填 API Key"]) {
+            statusText = @"就绪";
+        }
+        NSString *t = on ? [NSString stringWithFormat:@"同传开 · %@", statusText] : @"同传关";
         [gToggleBtn setTitle:t forState:UIControlStateNormal];
         gToggleBtn.backgroundColor = on
             ? [UIColor colorWithRed:0.16 green:0.72 blue:0.48 alpha:0.90]
@@ -116,6 +122,12 @@ static void VBEnsureClientsConnected(void) {
         VBRingBufferClear(&gUpRing);
         VBRingBufferClear(&gDownRing);
         gLastStatus = @"已关闭";
+        VBUpdateOverlayUI();
+        return;
+    }
+
+    if (cfg.apiKey.length == 0) {
+        gLastStatus = @"未填 API Key";
         VBUpdateOverlayUI();
         return;
     }
@@ -163,6 +175,11 @@ static void VBReloadConfig(void) {
     gConfig = fresh;
     os_unfair_lock_unlock(&gStateLock);
     VBSyncAtomicConfig(fresh);
+    if (fresh.apiKey.length == 0) {
+        gLastStatus = @"未填 API Key";
+    } else if ([gLastStatus isEqualToString:@"未填 API Key"]) {
+        gLastStatus = @"就绪";
+    }
     if (gActiveUnit) {
         VBEnsureClientsConnected();
     } else {
@@ -349,8 +366,11 @@ static OSStatus VBHookAudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID
 }
 
 static OSStatus VBHookAudioOutputUnitStart(AudioUnit ci) {
-    if (ci == gActiveUnit && atomic_load(&gEnabledAtom)) {
-        VBEnsureClientsConnected();
+    if (ci == gActiveUnit) {
+        VBReloadConfig();
+        if (atomic_load(&gEnabledAtom)) {
+            VBEnsureClientsConnected();
+        }
     }
     return gOrigAudioOutputUnitStart(ci);
 }
@@ -382,21 +402,21 @@ static OSStatus VBHookAudioOutputUnitStop(AudioUnit ci) {
     return h;
 }
 - (void)toggleEnabled {
+    VBConfig *fresh = [VBConfig loadFromDisk];
+    fresh.enabled = !fresh.enabled;
     os_unfair_lock_lock(&gStateLock);
-    if (!gConfig) gConfig = [VBConfig loadFromDisk];
-    gConfig.enabled = !gConfig.enabled;
-    VBConfig *copyCfg = gConfig;
+    gConfig = fresh;
     os_unfair_lock_unlock(&gStateLock);
-    [copyCfg saveToDiskAndNotify:NO];
+    [fresh saveToDiskAndNotify:NO];
     VBEnsureClientsConnected();
 }
 - (void)cycleMode {
+    VBConfig *fresh = [VBConfig loadFromDisk];
+    fresh.mode = (fresh.mode + 1) % 4;
     os_unfair_lock_lock(&gStateLock);
-    if (!gConfig) gConfig = [VBConfig loadFromDisk];
-    gConfig.mode = (gConfig.mode + 1) % 4;
-    VBConfig *copyCfg = gConfig;
+    gConfig = fresh;
     os_unfair_lock_unlock(&gStateLock);
-    [copyCfg saveToDiskAndNotify:NO];
+    [fresh saveToDiskAndNotify:NO];
     VBEnsureClientsConnected();
 }
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
@@ -424,14 +444,14 @@ static void VBSetupFloatingUI(void) {
         if (!scene) return;
         CGRect bounds = scene.coordinateSpace.bounds;
         UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
-        w.frame = CGRectMake(12.0, 128.0, 184.0, 96.0);
+        w.frame = CGRectMake(12.0, 128.0, 200.0, 96.0);
         w.windowLevel = UIWindowLevelAlert + 55.0;
         w.backgroundColor = UIColor.clearColor;
         w.rootViewController = [[UIViewController alloc] init];
         w.rootViewController.view.backgroundColor = UIColor.clearColor;
 
         UIButton *tBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        tBtn.frame = CGRectMake(0, 0, 128.0, 32.0);
+        tBtn.frame = CGRectMake(0, 0, 168.0, 32.0);
         tBtn.layer.cornerRadius = 16.0;
         tBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
         [tBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
@@ -447,7 +467,7 @@ static void VBSetupFloatingUI(void) {
         [mBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         [mBtn addTarget:[VBOverlayHelper shared] action:@selector(cycleMode) forControlEvents:UIControlEventTouchUpInside];
 
-        UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(0, 68.0, MIN(bounds.size.width - 24.0, 184.0), 26.0)];
+        UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(0, 68.0, MIN(bounds.size.width - 24.0, 200.0), 26.0)];
         sub.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.70];
         sub.layer.cornerRadius = 8.0;
         sub.clipsToBounds = YES;
@@ -484,6 +504,12 @@ static void VBInit(void) {
         notify_register_dispatch([kVBPrefsChangedNotification UTF8String], &tok, dispatch_get_main_queue(), ^(__unused int t) {
             VBReloadConfig();
         });
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(__unused NSNotification *note) {
+            VBReloadConfig();
+        }];
         VBSetupFloatingUI();
     }
 }

@@ -32,7 +32,7 @@ extern NSString * const kVBLogFilePath;
 
 + (instancetype)defaultConfig;
 + (instancetype)loadFromDisk;
-- (void)saveToDiskAndNotify:(BOOL)notify;
+- (BOOL)saveToDiskAndNotify:(BOOL)notify;
 - (NSString *)resolvedWebSocketURL;
 - (NSString *)uplinkInstructions;
 - (NSString *)downlinkInstructions;

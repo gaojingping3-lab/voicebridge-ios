@@ -10,6 +10,7 @@
 @property (nonatomic, strong) dispatch_queue_t sendQueue;
 @property (nonatomic, strong) NSMutableData *pendingPCM;
 @property (nonatomic, assign) BOOL sessionConfigured;
+@property (nonatomic, assign) BOOL intentionalClose;
 @end
 
 @implementation VBRealtimeClient
@@ -41,6 +42,7 @@
         return;
     }
 
+    self.intentionalClose = NO;
     self.activeConfig = config;
     self.activeInstructions = instructions ?: @"";
     self.sessionConfigured = NO;
@@ -68,6 +70,7 @@
 }
 
 - (void)disconnect {
+    self.intentionalClose = YES;
     self.isConnected = NO;
     self.sessionConfigured = NO;
     if (self.wsTask) {
@@ -146,23 +149,43 @@
     });
 }
 
+- (void)reportConnectionError:(NSError *)error response:(NSURLResponse *)response {
+    if (self.intentionalClose) return;
+    self.isConnected = NO;
+    NSInteger httpCode = 0;
+    if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+        httpCode = ((NSHTTPURLResponse *)response).statusCode;
+    }
+    if (httpCode == 401) {
+        [self emitStatus:@"密钥错误(401)"];
+        [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 认证失败 HTTP 401：API Key 错误或已失效", self.label]];
+    } else if (httpCode == 403) {
+        [self emitStatus:@"无权限(403)"];
+        [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 拒绝访问 HTTP 403：无权访问模型或账户余额不足", self.label]];
+    } else if (httpCode > 0) {
+        [self emitStatus:[NSString stringWithFormat:@"错误(%ld)", (long)httpCode]];
+        [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 握手失败 HTTP %ld: %@", self.label, (long)httpCode, error.localizedDescription ?: @""]];
+    } else {
+        [self emitStatus:@"连接失败"];
+        [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 连接异常: %@", self.label, error.localizedDescription ?: @"未知错误"]];
+    }
+}
+
 - (void)receiveNextMessage {
     __weak VBRealtimeClient *weakSelf = self;
-    [self.wsTask receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage * _Nullable message, NSError * _Nullable error) {
+    NSURLSessionWebSocketTask *task = self.wsTask;
+    if (!task) return;
+    [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage * _Nullable message, NSError * _Nullable error) {
         __strong VBRealtimeClient *strongSelf = weakSelf;
         if (!strongSelf) return;
         if (error) {
-            if (strongSelf.isConnected) {
-                [strongSelf emitStatus:@"连接断开"];
-                [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 接收异常: %@", strongSelf.label, error.localizedDescription]];
-            }
-            strongSelf.isConnected = NO;
+            [strongSelf reportConnectionError:error response:task.response];
             return;
         }
         if (message.type == NSURLSessionWebSocketMessageTypeString && message.string.length > 0) {
             [strongSelf handleEventString:message.string];
         }
-        if (strongSelf.wsTask) {
+        if (strongSelf.wsTask == task && !strongSelf.intentionalClose) {
             [strongSelf receiveNextMessage];
         }
     }];
@@ -198,7 +221,7 @@
         }
     } else if ([type isEqualToString:@"error"]) {
         NSDictionary *errObj = evt[@"error"];
-        NSString *msg = [errObj isKindOfClass:[NSDictionary class]] ? (errObj[@"message"] ?: @"未知错误") : @"错误";
+        NSString *msg = [errObj isKindOfClass:[NSictionary class]] ? (errObj[@"message"] ?: @"未知错误") : @"错误";
         [self emitStatus:@"API 报错"];
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 服务端错误: %@", self.label, msg]];
     }
@@ -214,9 +237,16 @@
 
 - (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode reason:(NSData *)reason {
     self.isConnected = NO;
+    if (self.intentionalClose) return;
     NSString *r = reason.length > 0 ? [[NSString alloc] initWithData:reason encoding:NSUTF8StringEncoding] : @"";
     [self emitStatus:@"已断开"];
     [VBConfig appendLog:[NSString stringWithFormat:@"[%@] WebSocket 已关闭 code=%ld %@", self.label, (long)closeCode, r ?: @""]];
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    if (error && !self.intentionalClose) {
+        [self reportConnectionError:error response:task.response];
+    }
 }
 
 @end
