@@ -245,7 +245,7 @@ static void VBReloadConfig(void) {
     VBSyncAtomicConfig(fresh);
     if (fresh.apiKey.length == 0) {
         gLastStatus = @"未填 API Key";
-    } else if ([gLastStatus isEqualToString:@"未填 API Key"]) {
+    } else if (!atomic_load(&gUpConnectedAtom)) {
         gLastStatus = @"就绪";
     }
     if (gActiveCallUnit) {

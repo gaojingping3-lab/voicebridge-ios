@@ -11,6 +11,7 @@
 @property (nonatomic, strong) NSMutableData *pendingPCM;
 @property (nonatomic, assign) BOOL sessionConfigured;
 @property (nonatomic, assign) BOOL intentionalClose;
+@property (nonatomic, copy, nullable) NSString *lastServerError;
 @end
 
 @implementation VBRealtimeClient
@@ -43,6 +44,7 @@
     }
 
     self.intentionalClose = NO;
+    self.lastServerError = nil;
     self.activeConfig = config;
     self.activeInstructions = instructions ?: @"";
     self.sessionConfigured = NO;
@@ -104,25 +106,17 @@
     NSString *voice = self.activeConfig.voiceName.length > 0 ? self.activeConfig.voiceName : @"Tina";
     NSInteger sil = MAX(250, MIN(2000, self.activeConfig.silenceMs));
     NSString *eid = [NSString stringWithFormat:@"evt_%lld", (long long)([[NSDate date] timeIntervalSince1970] * 1000.0)];
+    // Exact official Qwen3.8-Omni-Flash-Realtime session.update schema (defaults: 16kHz PCM in / 24kHz PCM out)
     NSDictionary *payload = @{
         @"event_id": eid,
         @"type": @"session.update",
         @"session": @{
             @"modalities": @[ @"text", @"audio" ],
             @"instructions": self.activeInstructions ?: @"",
-            @"audio": @{
-                @"input": @{
-                    @"format": @{ @"type": @"pcm", @"sample_rate": @16000 }
-                },
-                @"output": @{
-                    @"voice": voice,
-                    @"format": @{ @"type": @"pcm", @"sample_rate": @24000 }
-                }
-            },
+            @"voice": voice,
             @"turn_detection": @{
-                @"type": @"semantic_vad",
+                @"type": @"server_vad",
                 @"threshold": @0.5,
-                @"prefix_padding_ms": @350,
                 @"silence_duration_ms": @(sil)
             }
         }
@@ -152,6 +146,11 @@
 - (void)reportConnectionError:(NSError *)error response:(NSURLResponse *)response {
     if (self.intentionalClose) return;
     self.isConnected = NO;
+    // Preserve explicit server JSON error if we already received one before socket close
+    if (self.lastServerError.length > 0) {
+        [self emitStatus:@"API 报错"];
+        return;
+    }
     NSInteger httpCode = 0;
     if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
         httpCode = ((NSHTTPURLResponse *)response).statusCode;
@@ -162,12 +161,16 @@
     } else if (httpCode == 403) {
         [self emitStatus:@"无权限(403)"];
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 拒绝访问 HTTP 403：无权访问模型或账户余额不足", self.label]];
-    } else if (httpCode > 0) {
+    } else if (httpCode >= 400) {
         [self emitStatus:[NSString stringWithFormat:@"错误(%ld)", (long)httpCode]];
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 握手失败 HTTP %ld: %@", self.label, (long)httpCode, error.localizedDescription ?: @""]];
     } else {
-        [self emitStatus:@"连接失败"];
-        [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 连接异常: %@", self.label, error.localizedDescription ?: @"未知错误"]];
+        // HTTP 101 means WebSocket handshake succeeded; disconnect happened afterward
+        [self emitStatus:@"连接已断开"];
+        if (self.onTranscript && error.localizedDescription.length > 0) {
+            self.onTranscript(@"提示", error.localizedDescription);
+        }
+        [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 连接断开: %@", self.label, error.localizedDescription ?: @"服务端关闭"]];
     }
 }
 
@@ -202,6 +205,7 @@
     if ([type isEqualToString:@"session.created"]) {
         [self sendSessionUpdate];
     } else if ([type isEqualToString:@"session.updated"]) {
+        self.isConnected = YES;
         [self emitStatus:@"已连接"];
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 会话配置完成", self.label]];
     } else if ([type isEqualToString:@"input_audio_buffer.speech_started"]) {
@@ -222,7 +226,11 @@
     } else if ([type isEqualToString:@"error"]) {
         NSDictionary *errObj = evt[@"error"];
         NSString *msg = [errObj isKindOfClass:[NSDictionary class]] ? (errObj[@"message"] ?: @"未知错误") : @"错误";
+        self.lastServerError = msg;
         [self emitStatus:@"API 报错"];
+        if (self.onTranscript) {
+            self.onTranscript(@"报错", msg);
+        }
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 服务端错误: %@", self.label, msg]];
     }
 }
@@ -230,16 +238,20 @@
 #pragma mark - NSURLSessionWebSocketDelegate
 
 - (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didOpenWithProtocol:(NSString *)protocol {
-    self.isConnected = YES;
     [self emitStatus:@"初始化会话..."];
-    [self sendSessionUpdate];
+    // Wait for session.created before sending session.update (per Bailian Qwen3.8 spec)
 }
 
 - (void)URLSession:(NSURLSession *)session webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode reason:(NSData *)reason {
     self.isConnected = NO;
     if (self.intentionalClose) return;
     NSString *r = reason.length > 0 ? [[NSString alloc] initWithData:reason encoding:NSUTF8StringEncoding] : @"";
-    [self emitStatus:@"已断开"];
+    if (self.lastServerError.length == 0) {
+        [self emitStatus:@"已断开"];
+        if (r.length > 0 && self.onTranscript) {
+            self.onTranscript(@"断开", r);
+        }
+    }
     [VBConfig appendLog:[NSString stringWithFormat:@"[%@] WebSocket 已关闭 code=%ld %@", self.label, (long)closeCode, r ?: @""]];
 }
 

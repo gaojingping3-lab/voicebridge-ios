@@ -119,8 +119,26 @@
             NSData *data = [message.string dataUsingEncoding:NSUTF8StringEncoding];
             NSDictionary *evt = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
             NSString *type = [evt isKindOfClass:[NSDictionary class]] ? evt[@"type"] : nil;
-            if ([type isEqualToString:@"session.created"] || [type isEqualToString:@"session.updated"]) {
-                NSString *msg = [NSString stringWithFormat:@"API Key 有效！已成功通过阿里云百炼实时语音认证。\n模型：%@", strongSelf.modelName];
+            if ([type isEqualToString:@"session.created"]) {
+                NSDictionary *upd = @{
+                    @"type": @"session.update",
+                    @"session": @{
+                        @"modalities": @[ @"text", @"audio" ],
+                        @"voice": @"Tina",
+                        @"turn_detection": @{ @"type": @"server_vad", @"threshold": @0.5, @"silence_duration_ms": @550 }
+                    }
+                };
+                NSData *ud = [NSJSONSerialization dataWithJSONObject:upd options:0 error:nil];
+                if (ud && strongSelf.wsTask) {
+                    NSString *ut = [[NSString alloc] initWithData:ud encoding:NSUTF8StringEncoding];
+                    NSURLSessionWebSocketMessage *um = [[NSURLSessionWebSocketMessage alloc] initWithString:ut];
+                    [strongSelf.wsTask sendMessage:um completionHandler:^(__unused NSError * _Nullable e) {}];
+                }
+                [strongSelf readFirstMessage];
+                return;
+            }
+            if ([type isEqualToString:@"session.updated"]) {
+                NSString *msg = [NSString stringWithFormat:@"API Key 有效！认证与实时语音会话配置全部通过。\n模型：%@", strongSelf.modelName];
                 [strongSelf finishWithOK:YES title:@"校验通过" detail:msg];
                 return;
             }
@@ -148,7 +166,7 @@
         [self finishWithOK:NO title:@"无权访问 (403)" detail:@"密钥被拒绝访问该实时语音模型：请确认阿里云百炼已开通服务、账户有余额，且业务空间 ID 正确。"];
     } else if (httpCode == 404) {
         [self finishWithOK:NO title:@"接口地址不存在 (404)" detail:@"请检查「业务空间 ID」是否填写有误（一般留空即可）。"];
-    } else if (httpCode > 0) {
+    } else if (httpCode >= 400) {
         [self finishWithOK:NO title:[NSString stringWithFormat:@"校验失败 (HTTP %ld)", (long)httpCode] detail:error.localizedDescription ?: @"服务器拒绝握手。"];
     } else {
         [self finishWithOK:NO title:@"连接失败" detail:[NSString stringWithFormat:@"无法连接阿里云百炼服务器：%@", error.localizedDescription ?: @"请检查网络"]];
