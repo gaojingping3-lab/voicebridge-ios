@@ -11,6 +11,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onTranscript)(NSString *role, NSString *text);
 @property (nonatomic, copy, nullable) void (^onStatusChange)(NSString *status);
 @property (nonatomic, copy, nullable) void (^onSpeechStart)(void);
+@property (nonatomic, copy, nullable) void (^onResponseStart)(void);
 
 - (instancetype)initWithLabel:(NSString *)label;
 - (void)connectWithConfig:(VBConfig *)config instructions:(NSString *)instructions;

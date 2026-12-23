@@ -177,7 +177,7 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     self.sessionConfigured = YES;
     self.stage = @"配置会话";
     NSString *voice = self.activeConfig.voiceName.length > 0 ? self.activeConfig.voiceName : @"Tina";
-    NSInteger sil = MAX(250, MIN(2000, self.activeConfig.silenceMs));
+    NSInteger sil = (self.activeConfig.silenceMs > 0 && self.activeConfig.silenceMs < 350) ? MAX(200, self.activeConfig.silenceMs) : 300;
     NSString *evtId = [NSString stringWithFormat:@"event_%lld", (long long)([[NSDate date] timeIntervalSince1970] * 1000.0)];
     NSDictionary *payload = @{
         @"event_id": evtId,
@@ -188,7 +188,7 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
             @"turn_detection": @{
                 @"type": @"server_vad",
                 @"threshold": @0.5,
-                @"prefix_padding_ms": @500,
+                @"prefix_padding_ms": @300,
                 @"silence_duration_ms": @(sil)
             },
             @"audio": @{
@@ -220,8 +220,8 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     NSData *chunk = [NSData dataWithBytes:samples length:count * sizeof(int16_t)];
     dispatch_async(self.netQueue, ^{
         [self.pendingPCM appendData:chunk];
-        // Send in 100ms chunks (1600 samples = 3200 bytes)
-        const NSUInteger kFrameBytes = 3200;
+        // Send in 40ms chunks (640 samples = 1280 bytes) for lower latency
+        const NSUInteger kFrameBytes = 1280;
         while (self.pendingPCM.length >= kFrameBytes) {
             NSData *slice = [self.pendingPCM subdataWithRange:NSMakeRange(0, kFrameBytes)];
             [self.pendingPCM replaceBytesInRange:NSMakeRange(0, kFrameBytes) withBytes:NULL length:0];
@@ -315,6 +315,8 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         [self emitStatus:@"已连接"];
         [self scheduleKeepAlivePing:self.conn];
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 会话配置完成", self.label]];
+    } else if ([type isEqualToString:@"response.created"]) {
+        if (self.onResponseStart) self.onResponseStart();
     } else if ([type isEqualToString:@"input_audio_buffer.speech_started"]) {
         if (self.onSpeechStart) self.onSpeechStart();
     } else if ([type isEqualToString:@"response.audio.delta"]) {
