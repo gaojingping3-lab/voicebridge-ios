@@ -250,6 +250,25 @@ static void VBEnsureParentDir(NSString *filePath) {
     return [NSString stringWithFormat:@"wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=%@", model];
 }
 
+- (NSString *)resolvedASRWebSocketURL {
+    NSString *ws = [self.workspaceId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *reg = (self.region.length > 0) ? self.region : @"cn-beijing";
+    if (ws.length > 0) {
+        return [NSString stringWithFormat:@"wss://%@.%@.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime", ws, reg];
+    }
+    NSString *custom = [self.customWssUrl stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (custom.length > 0) {
+        NSURL *u = [NSURL URLWithString:custom];
+        if (u.host.length > 0) {
+            return [NSString stringWithFormat:@"wss://%@/api-ws/v1/realtime?model=qwen3-asr-flash-realtime", u.host];
+        }
+    }
+    if ([reg isEqualToString:@"ap-southeast-1"]) {
+        return @"wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime";
+    }
+    return @"wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=qwen3-asr-flash-realtime";
+}
+
 - (NSString *)uplinkInstructions {
     switch (self.mode) {
         case VBModeTranslateZhToJa:

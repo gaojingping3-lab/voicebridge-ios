@@ -18,6 +18,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)connectWithConfig:(VBConfig *)config instructions:(NSString *)instructions;
 - (void)sendPCM16k:(const int16_t *)samples count:(size_t)count;
 - (void)sendTextForSpeech:(NSString *)text;
+- (void)sendTextForSpeech:(NSString *)text isDownlink:(BOOL)isDownlink;
 - (void)disconnect;
 
 @end

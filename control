@@ -1,6 +1,6 @@
 Package: com.axs.voicebridge
 Name: VoiceBridge 实时同传变声
-Version: 1.0.13
+Version: 1.0.14
 Architecture: iphoneos-arm64
 Description: 抖音极速版原生音频流实时AI同声传译与变声插件（阿里云百炼 Qwen-Omni-Realtime）
 Maintainer: axs

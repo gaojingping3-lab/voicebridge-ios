@@ -11,12 +11,11 @@
 #import "VBPrefs.h"
 #import "VBRingBuffer.h"
 #import "VBRealtimeClient.h"
+#import "VBASRClient.h"
 
 #define kRingCapacity (24000 * 35) // 35 seconds buffer at 24kHz
 #define kScratchMax   2048
 #define kMaxCallUnits 8
-
-static void VBStopLocalPreview(void);
 
 typedef struct {
     AudioUnit unit;
@@ -40,6 +39,8 @@ static VBConfig *gConfig = nil;
 static os_unfair_lock gStateLock = OS_UNFAIR_LOCK_INIT;
 static VBRealtimeClient *gUplinkClient = nil;
 static VBRealtimeClient *gDownlinkClient = nil;
+static VBASRClient *gUplinkASR = nil;
+static VBASRClient *gDownlinkASR = nil;
 
 // Lock-free atomic mirrors for the real-time AudioUnit thread (zero ObjC/lock overhead)
 static atomic_bool gEnabledAtom = false;
@@ -49,6 +50,8 @@ static atomic_int  gModeAtom = 0;
 static atomic_int  gOrigDownGainMilli = 150; // 0.15f
 static atomic_bool gUpConnectedAtom = false;
 static atomic_bool gDownConnectedAtom = false;
+static atomic_bool gUpASRConnectedAtom = false;
+static atomic_bool gDownASRConnectedAtom = false;
 
 #define kLastClipCapacity (24000 * 35) // Cache up to 35s of last translated sentence at 24kHz
 
@@ -267,6 +270,8 @@ static void VBEnsureClientsConnected(void) {
     if (!cfg || !cfg.enabled) {
         atomic_store(&gUpConnectedAtom, false);
         atomic_store(&gDownConnectedAtom, false);
+        atomic_store(&gUpASRConnectedAtom, false);
+        atomic_store(&gDownASRConnectedAtom, false);
         atomic_store(&gTTSBusyAtom, false);
         atomic_store(&gPendingTTSAutoArmAtom, false);
         atomic_store(&gReplayHapticArmedAtom, false);
@@ -276,6 +281,8 @@ static void VBEnsureClientsConnected(void) {
         VBStopLocalPreview();
         [gUplinkClient disconnect];
         [gDownlinkClient disconnect];
+        [gUplinkASR disconnect];
+        [gDownlinkASR disconnect];
         VBRingBufferClear(&gUpRing);
         VBRingBufferClear(&gDownRing);
         gLastStatus = @"已关闭";
@@ -355,6 +362,32 @@ static void VBEnsureClientsConnected(void) {
     }
     [gUplinkClient connectWithConfig:cfg instructions:[cfg uplinkInstructions]];
 
+    if (atomic_load(&gAudioRunningAtom)) {
+        if (!gUplinkASR) {
+            gUplinkASR = [[VBASRClient alloc] initWithLabel:@"上行ASR"];
+            gUplinkASR.onInterimText = ^(NSString *text) {
+                VBShowSubtitle(@"听见", text);
+            };
+            gUplinkASR.onFinalText = ^(NSString *text) {
+                VBShowSubtitle(@"已识别", text);
+                if (gUplinkClient && gUplinkClient.isConnected) {
+                    [gUplinkClient sendTextForSpeech:text isDownlink:NO];
+                }
+            };
+            gUplinkASR.onStatusChange = ^(NSString *status) {
+                BOOL ok = [status isEqualToString:@"已连接"];
+                atomic_store(&gUpASRConnectedAtom, ok ? true : false);
+                if ([status hasPrefix:@"识别报错"] || [status hasPrefix:@"识别断开"] || [status hasPrefix:@"ASR"]) {
+                    VBShowSubtitle(@"识别", status);
+                }
+            };
+        }
+        [gUplinkASR connectWithConfig:cfg language:@"zh"];
+    } else if (gUplinkASR) {
+        atomic_store(&gUpASRConnectedAtom, false);
+        [gUplinkASR disconnect];
+    }
+
     if (cfg.mode == VBModeBilingualZhEn) {
         if (!gDownlinkClient) {
             gDownlinkClient = [[VBRealtimeClient alloc] initWithLabel:@"对方"];
@@ -369,10 +402,33 @@ static void VBEnsureClientsConnected(void) {
             };
         }
         [gDownlinkClient connectWithConfig:cfg instructions:[cfg downlinkInstructions]];
-    } else if (gDownlinkClient) {
-        atomic_store(&gDownConnectedAtom, false);
-        [gDownlinkClient disconnect];
-        VBRingBufferClear(&gDownRing);
+        if (atomic_load(&gAudioRunningAtom)) {
+            if (!gDownlinkASR) {
+                gDownlinkASR = [[VBASRClient alloc] initWithLabel:@"下行ASR"];
+                gDownlinkASR.onFinalText = ^(NSString *text) {
+                    if (gDownlinkClient && gDownlinkClient.isConnected) {
+                        [gDownlinkClient sendTextForSpeech:text isDownlink:YES];
+                    }
+                };
+                gDownlinkASR.onStatusChange = ^(NSString *status) {
+                    atomic_store(&gDownASRConnectedAtom, [status isEqualToString:@"已连接"] ? true : false);
+                };
+            }
+            [gDownlinkASR connectWithConfig:cfg language:@"en"];
+        } else if (gDownlinkASR) {
+            atomic_store(&gDownASRConnectedAtom, false);
+            [gDownlinkASR disconnect];
+        }
+    } else {
+        if (gDownlinkClient) {
+            atomic_store(&gDownConnectedAtom, false);
+            [gDownlinkClient disconnect];
+            VBRingBufferClear(&gDownRing);
+        }
+        if (gDownlinkASR) {
+            atomic_store(&gDownASRConnectedAtom, false);
+            [gDownlinkASR disconnect];
+        }
     }
 }
 
@@ -660,11 +716,11 @@ static OSStatus VBHookAudioUnitRender(AudioUnit inUnit, AudioUnitRenderActionFla
     if (!isCall) return err;
 
     BOOL duck = (atomic_load(&gDuckAtom) && VBRingBufferAvailable(&gDownRing) > 240);
-    if (!duck && !atomic_load(&gSuppressMicUploadAtom) && atomic_load(&gUpConnectedAtom) && gUplinkClient) {
+    if (!duck && !atomic_load(&gSuppressMicUploadAtom) && atomic_load(&gUpASRConnectedAtom) && gUplinkASR) {
         size_t count = 0;
         VBReadMono16kFromABL(ioData, inNumberFrames, inRate, inFloat, inNI, inCh, gUpMonoScratch, gUp16kScratch, &count);
         if (count > 0) {
-            [gUplinkClient sendPCM16k:gUp16kScratch count:count];
+            [gUplinkASR sendPCM16k:gUp16kScratch count:count];
         }
     }
 
@@ -709,11 +765,13 @@ static OSStatus VBRenderCallback(void *inRefCon, AudioUnitRenderActionFlags *ioA
     }
     if (!atomic_load(&gEnabledAtom) || !ioData || ioData->mNumberBuffers == 0) return err;
 
-    if (atomic_load(&gModeAtom) == VBModeBilingualZhEn && atomic_load(&gDownConnectedAtom) && gDownlinkClient) {
-        size_t count = 0;
-        VBReadMono16kFromABL(ioData, inNumberFrames, outRate, outFloat, outNI, outCh, gDownMonoScratch, gDown16kScratch, &count);
-        if (count > 0) {
-            [gDownlinkClient sendPCM16k:gDown16kScratch count:count];
+    if (atomic_load(&gModeAtom) == VBModeBilingualZhEn) {
+        if (atomic_load(&gDownASRConnectedAtom) && gDownlinkASR) {
+            size_t count = 0;
+            VBReadMono16kFromABL(ioData, inNumberFrames, outRate, outFloat, outNI, outCh, gDownMonoScratch, gDown16kScratch, &count);
+            if (count > 0) {
+                [gDownlinkASR sendPCM16k:gDown16kScratch count:count];
+            }
         }
         float origGain = (float)atomic_load(&gOrigDownGainMilli) / 1000.0f;
         VBMixOrReplace24kToABL(&gDownRing, ioData, inNumberFrames, outRate, outFloat, outNI, outCh, NO, origGain, gDown24kScratch);
@@ -825,9 +883,6 @@ static OSStatus VBHookAudioOutputUnitStart(AudioUnit ci) {
         atomic_store(&gReplayHapticArmedAtom, false);
         atomic_store(&gSuppressMicUploadAtom, false);
         VBReloadConfig();
-        if (atomic_load(&gEnabledAtom)) {
-            VBEnsureClientsConnected();
-        }
     }
     return gOrigAudioOutputUnitStart(ci);
 }
@@ -839,8 +894,12 @@ static OSStatus VBHookAudioOutputUnitStop(AudioUnit ci) {
         atomic_store(&gReplayHapticArmedAtom, false);
         atomic_store(&gUpConnectedAtom, false);
         atomic_store(&gDownConnectedAtom, false);
+        atomic_store(&gUpASRConnectedAtom, false);
+        atomic_store(&gDownASRConnectedAtom, false);
         [gUplinkClient disconnect];
         [gDownlinkClient disconnect];
+        [gUplinkASR disconnect];
+        [gDownlinkASR disconnect];
         VBRingBufferClear(&gUpRing);
         VBRingBufferClear(&gDownRing);
     }
@@ -864,8 +923,12 @@ static OSStatus VBHookAudioComponentInstanceDispose(AudioComponentInstance inIns
             atomic_store(&gReplayHapticArmedAtom, false);
             atomic_store(&gUpConnectedAtom, false);
             atomic_store(&gDownConnectedAtom, false);
+            atomic_store(&gUpASRConnectedAtom, false);
+            atomic_store(&gDownASRConnectedAtom, false);
             [gUplinkClient disconnect];
             [gDownlinkClient disconnect];
+            [gUplinkASR disconnect];
+            [gDownlinkASR disconnect];
         }
     }
     return gOrigAudioComponentInstanceDispose(inInstance);

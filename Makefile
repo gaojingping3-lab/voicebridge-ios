@@ -10,6 +10,7 @@ TWEAK_NAME = VoiceBridge
 VoiceBridge_FILES = \
 	Shared/VBPrefs.m \
 	Engine/VBRealtimeClient.m \
+	Engine/VBASRClient.m \
 	Tweak/VBAudioHook.m
 
 VoiceBridge_CFLAGS = -fobjc-arc -I$(CURDIR)/Shared -I$(CURDIR)/Engine

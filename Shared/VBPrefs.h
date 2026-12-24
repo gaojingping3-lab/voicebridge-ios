@@ -35,6 +35,7 @@ extern NSString * const kVBLogFilePath;
 - (BOOL)saveToDiskAndNotify:(BOOL)notify;
 + (NSString *)resolvedJBRootPrefix;
 - (NSString *)resolvedWebSocketURL;
+- (NSString *)resolvedASRWebSocketURL;
 - (NSString *)uplinkInstructions;
 - (NSString *)downlinkInstructions;
 
