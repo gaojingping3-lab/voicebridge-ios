@@ -473,7 +473,7 @@ static void VBPromptAPIKeyInApp(void) {
         [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
             tf.text = cur.apiKey ?: @"";
             tf.placeholder = @"sk-...";
-            tf.clearButtonMode = UITextFieldViewWhileEditing;
+            tf.clearButtonMode = UITextFieldViewModeWhileEditing;
             tf.autocorrectionType = UITextAutocorrectionTypeNo;
             tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
         }];
@@ -562,7 +562,7 @@ static void VBPromptTTSInApp(void) {
                                                              preferredStyle:UIAlertControllerStyleAlert];
         [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
             tf.placeholder = @"输入想发出的话...";
-            tf.clearButtonMode = UITextFieldViewWhileEditing;
+            tf.clearButtonMode = UITextFieldViewModeWhileEditing;
             tf.returnKeyType = UIReturnKeyDone;
         }];
         [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
