@@ -86,6 +86,9 @@ static BOOL gLoggedAudioUnit = NO;
 
 // Floating pill & live subtitle UI
 static UIWindow *gOverlayWin = nil;
+static UIVisualEffectView *gOverlayCard = nil;
+static UIView *gStatusDot = nil;
+static UILabel *gStatusLabel = nil;
 static UIButton *gToggleBtn = nil;
 static UIButton *gModeBtn = nil;
 static UIButton *gReplayBtn = nil;
@@ -173,6 +176,14 @@ static void VBSyncAtomicConfig(VBConfig *cfg) {
     atomic_store(&gOrigDownGainMilli, milli);
 }
 
+static void VBStyleAction(UIButton *button, NSString *title, BOOL active) {
+    [button setTitle:title forState:UIControlStateNormal];
+    button.backgroundColor = active ? [UIColor colorWithRed:0.40 green:0.92 blue:0.73 alpha:1.0]
+                                    : [UIColor colorWithWhite:0.28 alpha:0.78];
+    [button setTitleColor:(active ? [UIColor colorWithWhite:0.08 alpha:1.0] : UIColor.whiteColor)
+                 forState:UIControlStateNormal];
+}
+
 static void VBUpdateOverlayUI(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gOverlayWin || !gConfig) return;
@@ -182,89 +193,74 @@ static void VBUpdateOverlayUI(void) {
         BOOL on = gConfig.enabled;
         CGRect scr = UIScreen.mainScreen.bounds;
         CGRect wf = gOverlayWin.frame;
-        if (on) {
-            wf.size.width = 228.0;
-            wf.size.height = 96.0;
-            wf.origin.x = MAX(8.0, MIN(scr.size.width - wf.size.width - 8.0, wf.origin.x));
-            wf.origin.y = MAX(54.0, MIN(scr.size.height - wf.size.height - 40.0, wf.origin.y));
-            gOverlayWin.frame = wf;
-            gToggleBtn.frame = CGRectMake(0, 0, 226.0, 30.0);
-            gToggleBtn.layer.cornerRadius = 15.0;
-            gToggleBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
-        } else {
-            wf.size.width = 64.0;
-            wf.size.height = 26.0;
-            wf.origin.x = MAX(8.0, MIN(scr.size.width - wf.size.width - 8.0, wf.origin.x));
-            wf.origin.y = MAX(54.0, MIN(scr.size.height - wf.size.height - 40.0, wf.origin.y));
-            gOverlayWin.frame = wf;
-            gToggleBtn.frame = CGRectMake(0, 0, 64.0, 26.0);
-            gToggleBtn.layer.cornerRadius = 13.0;
-            gToggleBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+        // Leave room outside the clipped material for the shadow.
+        CGFloat width = on ? MIN(270.0, scr.size.width - 24.0) : 70.0;
+        CGFloat height = on ? 102.0 : 28.0;
+        wf.size = CGSizeMake(width + 8.0, height + 8.0);
+        wf.origin.x = MAX(8.0, MIN(scr.size.width - wf.size.width - 8.0, wf.origin.x));
+        wf.origin.y = MAX(54.0, MIN(scr.size.height - wf.size.height - 40.0, wf.origin.y));
+        gOverlayWin.frame = wf;
+        CGRect cardFrame = CGRectMake(4, 4, width, height);
+        if (!CGRectEqualToRect(gOverlayCard.frame, cardFrame)) {
+            gOverlayCard.frame = cardFrame;
+            gOverlayCard.layer.cornerRadius = on ? 16.0 : 14.0;
+            gOverlayWin.rootViewController.view.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:cardFrame cornerRadius:gOverlayCard.layer.cornerRadius].CGPath;
+            CGFloat topHeight = on ? 36.0 : height;
+            gToggleBtn.frame = CGRectMake(0, 0, width, topHeight);
+            gStatusDot.frame = CGRectMake(10, topHeight / 2 - 4, 8, 8);
+            gStatusLabel.frame = CGRectMake(25, 0, width - 34, topHeight);
+            gStatusLabel.font = [UIFont systemFontOfSize:(on ? 13.0 : 11.0) weight:UIFontWeightSemibold];
+            gModeBtn.hidden = gReplayBtn.hidden = gTTSBtn.hidden = gPreviewBtn.hidden = !on;
+            gSubtitleLabel.hidden = !on;
+            if (on) {
+                CGFloat gap = 6.0;
+                CGFloat unit = (width - 20.0 - 3 * gap) / 4.0;
+                gModeBtn.frame = CGRectMake(10, 38, unit, 30);
+                gReplayBtn.frame = CGRectMake(CGRectGetMaxX(gModeBtn.frame) + gap, 38, unit + 18, 30);
+                gTTSBtn.frame = CGRectMake(CGRectGetMaxX(gReplayBtn.frame) + gap, 38, unit - 9, 30);
+                gPreviewBtn.frame = CGRectMake(CGRectGetMaxX(gTTSBtn.frame) + gap, 38, unit - 9, 30);
+                gSubtitleLabel.frame = CGRectMake(10, 76, width - 20, 16);
+            }
         }
 
         NSString *statusText = gLastStatus ?: @"就绪";
-        if (!VBHasAPIKey(gConfig)) {
+        BOOL hasKey = VBHasAPIKey(gConfig);
+        if (!hasKey) {
             statusText = @"未填 API Key";
         } else if ([statusText isEqualToString:@"未填 API Key"]) {
             statusText = @"就绪";
         }
-        NSString *t = on ? [NSString stringWithFormat:@"同传开 · %@", statusText] : @"同传关";
-        [gToggleBtn setTitle:t forState:UIControlStateNormal];
-        gToggleBtn.backgroundColor = on
-            ? [UIColor colorWithRed:0.16 green:0.72 blue:0.48 alpha:0.90]
-            : [UIColor colorWithWhite:0.10 alpha:0.72];
+        BOOL connected = on && hasKey && atomic_load(&gUpConnectedAtom);
+        BOOL connecting = on && hasKey && ([statusText containsString:@"连接中"] ||
+            [statusText containsString:@"重连"] || [statusText containsString:@"初始化"]);
+        gStatusDot.backgroundColor = connected ? [UIColor colorWithRed:0.29 green:0.90 blue:0.59 alpha:1.0]
+            : (connecting ? UIColor.systemOrangeColor : [UIColor colorWithWhite:0.64 alpha:1.0]);
+        gStatusLabel.text = on ? [NSString stringWithFormat:@"同传开 · %@", statusText] : @"同传关";
+        gToggleBtn.accessibilityLabel = gStatusLabel.text;
+        if (!on) return;
 
         NSArray *modeTitles = @[ @"中→英", @"中→日", @"AI变声", @"中⇄英" ];
         NSInteger m = MAX(0, MIN(3, gConfig.mode));
-        [gModeBtn setTitle:modeTitles[m] forState:UIControlStateNormal];
-        gModeBtn.hidden = !on;
-        gSubtitleLabel.hidden = !on;
+        VBStyleAction(gModeBtn, modeTitles[m], NO);
 
         os_unfair_lock_lock(&gClipLock);
         size_t clipLen = gLastClipLen;
         os_unfair_lock_unlock(&gClipLock);
 
-        if (gReplayBtn) {
-            gReplayBtn.hidden = !on;
-            BOOL armed = atomic_load(&gReplayArmedAtom);
-            if (armed) {
-                [gReplayBtn setTitle:@"待灌入..." forState:UIControlStateNormal];
-                gReplayBtn.backgroundColor = [UIColor colorWithRed:0.95 green:0.52 blue:0.12 alpha:0.95];
-            } else if (clipLen > 0) {
-                double sec = (double)clipLen / 24000.0;
-                [gReplayBtn setTitle:[NSString stringWithFormat:@"灌入 %.1fs", sec] forState:UIControlStateNormal];
-                gReplayBtn.backgroundColor = [UIColor colorWithRed:0.14 green:0.52 blue:0.92 alpha:0.92];
-            } else {
-                [gReplayBtn setTitle:@"灌入 (无)" forState:UIControlStateNormal];
-                gReplayBtn.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.75];
-            }
-        }
-        if (gTTSBtn) {
-            gTTSBtn.hidden = !on;
-            BOOL busy = atomic_load(&gTTSBusyAtom);
-            [gTTSBtn setTitle:(busy ? @"合成" : @"打字") forState:UIControlStateNormal];
-            gTTSBtn.backgroundColor = busy
-                ? [UIColor colorWithRed:0.65 green:0.42 blue:0.95 alpha:0.95]
-                : [UIColor colorWithRed:0.42 green:0.36 blue:0.90 alpha:0.92];
-        }
-        if (gPreviewBtn) {
-            gPreviewBtn.hidden = !on;
-            BOOL playing = (gPreviewPlayer && gPreviewPlayer.isPlaying);
-            [gPreviewBtn setTitle:(playing ? @"停止" : @"试听") forState:UIControlStateNormal];
-            gPreviewBtn.backgroundColor = playing
-                ? [UIColor colorWithRed:0.88 green:0.28 blue:0.32 alpha:0.92]
-                : (clipLen > 0
-                    ? [UIColor colorWithRed:0.12 green:0.62 blue:0.68 alpha:0.92]
-                    : [UIColor colorWithWhite:0.18 alpha:0.75]);
-        }
+        BOOL armed = atomic_load(&gReplayArmedAtom);
+        BOOL busy = atomic_load(&gTTSBusyAtom);
+        BOOL playing = (gPreviewPlayer && gPreviewPlayer.isPlaying);
+        NSString *replay = clipLen ? [NSString stringWithFormat:@"灌入 %.1fs", (double)clipLen / 24000.0] : @"灌入 (无)";
+        VBStyleAction(gReplayBtn, armed ? @"待灌入…" : replay, armed);
+        VBStyleAction(gTTSBtn, busy ? @"合成" : @"打字", busy);
+        VBStyleAction(gPreviewBtn, playing ? @"停止" : @"试听", playing);
     });
 }
 
 static void VBShowSubtitle(NSString *role, NSString *text) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gSubtitleLabel) return;
-        gSubtitleLabel.text = [NSString stringWithFormat:@" %@: %@", role, text];
-        gSubtitleLabel.hidden = NO;
+        gSubtitleLabel.text = [NSString stringWithFormat:@"%@：%@", role, text];
     });
 }
 
@@ -1086,6 +1082,18 @@ static OSStatus VBHookAudioComponentInstanceDispose(AudioComponentInstance inIns
 }
 @end
 
+static UIButton *VBOverlayActionButton(SEL action) {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    button.layer.cornerRadius = 15.0;
+    button.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium];
+    button.titleLabel.adjustsFontSizeToFitWidth = YES;
+    button.titleLabel.minimumScaleFactor = 0.85;
+    [button setTitleColor:[UIColor colorWithRed:0.40 green:0.92 blue:0.73 alpha:1.0] forState:UIControlStateHighlighted];
+    [button addTarget:[VBOverlayHelper shared] action:action forControlEvents:UIControlEventTouchUpInside];
+    [gOverlayCard.contentView addSubview:button];
+    return button;
+}
+
 static void VBSetupFloatingUI(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (gOverlayWin) return;
@@ -1097,83 +1105,65 @@ static void VBSetupFloatingUI(void) {
             }
         }
         if (!scene) return;
-        CGRect bounds = scene.coordinateSpace.bounds;
         UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
-        w.frame = CGRectMake(12.0, 128.0, 228.0, 96.0);
+        w.frame = CGRectMake(12.0, 128.0, 78.0, 36.0);
         w.windowLevel = UIWindowLevelAlert + 500.0;
         w.backgroundColor = UIColor.clearColor;
         w.rootViewController = [[UIViewController alloc] init];
-        w.rootViewController.view.backgroundColor = UIColor.clearColor;
+        UIView *root = w.rootViewController.view;
+        root.backgroundColor = UIColor.clearColor;
+        root.layer.shadowColor = UIColor.blackColor.CGColor;
+        root.layer.shadowOffset = CGSizeMake(0, 1);
+        root.layer.shadowRadius = 2.5;
+        root.layer.shadowOpacity = 0.24f;
+
+        UIBlurEffect *blur = nil;
+        if (@available(iOS 13.0, *)) {
+            if (!UIAccessibilityIsReduceTransparencyEnabled()) {
+                blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+            }
+        }
+        gOverlayCard = [[UIVisualEffectView alloc] initWithEffect:blur];
+        gOverlayCard.clipsToBounds = YES;
+        gOverlayCard.layer.borderWidth = 0.5;
+        gOverlayCard.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
+        gOverlayCard.contentView.backgroundColor = [UIColor colorWithWhite:0.065 alpha:(blur ? 0.64 : 0.96)];
+        [root addSubview:gOverlayCard];
 
         UIButton *tBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        tBtn.frame = CGRectMake(0, 0, 226.0, 30.0);
-        tBtn.layer.cornerRadius = 15.0;
-        tBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
-        [tBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        gStatusDot = [[UIView alloc] initWithFrame:CGRectZero];
+        gStatusDot.layer.cornerRadius = 4.0;
+        gStatusDot.userInteractionEnabled = NO;
+        [tBtn addSubview:gStatusDot];
+        gStatusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        gStatusLabel.textColor = UIColor.whiteColor;
+        gStatusLabel.textAlignment = NSTextAlignmentLeft;
+        gStatusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        [tBtn addSubview:gStatusLabel];
         [tBtn addTarget:[VBOverlayHelper shared] action:@selector(toggleEnabled) forControlEvents:UIControlEventTouchUpInside];
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:[VBOverlayHelper shared] action:@selector(handlePan:)];
         [tBtn addGestureRecognizer:pan];
         UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:[VBOverlayHelper shared] action:@selector(handleLongPress:)];
         lp.minimumPressDuration = 0.6;
         [tBtn addGestureRecognizer:lp];
+        [gOverlayCard.contentView addSubview:tBtn];
+        gToggleBtn = tBtn;
+        gModeBtn = VBOverlayActionButton(@selector(cycleMode));
+        gReplayBtn = VBOverlayActionButton(@selector(triggerReplay));
+        gTTSBtn = VBOverlayActionButton(@selector(promptTTS));
+        gPreviewBtn = VBOverlayActionButton(@selector(previewClip));
 
-        UIButton *mBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        mBtn.frame = CGRectMake(0, 34.0, 58.0, 28.0);
-        mBtn.layer.cornerRadius = 14.0;
-        mBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
-        mBtn.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.85];
-        [mBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        [mBtn addTarget:[VBOverlayHelper shared] action:@selector(cycleMode) forControlEvents:UIControlEventTouchUpInside];
-
-        UIButton *rBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        rBtn.frame = CGRectMake(62.0, 34.0, 72.0, 28.0);
-        rBtn.layer.cornerRadius = 14.0;
-        rBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
-        rBtn.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.75];
-        [rBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        [rBtn setTitle:@"灌入 (无)" forState:UIControlStateNormal];
-        [rBtn addTarget:[VBOverlayHelper shared] action:@selector(triggerReplay) forControlEvents:UIControlEventTouchUpInside];
-
-        UIButton *ttsBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        ttsBtn.frame = CGRectMake(138.0, 34.0, 42.0, 28.0);
-        ttsBtn.layer.cornerRadius = 14.0;
-        ttsBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
-        ttsBtn.backgroundColor = [UIColor colorWithRed:0.42 green:0.36 blue:0.90 alpha:0.92];
-        [ttsBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        [ttsBtn setTitle:@"打字" forState:UIControlStateNormal];
-        [ttsBtn addTarget:[VBOverlayHelper shared] action:@selector(promptTTS) forControlEvents:UIControlEventTouchUpInside];
-
-        UIButton *pBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        pBtn.frame = CGRectMake(184.0, 34.0, 42.0, 28.0);
-        pBtn.layer.cornerRadius = 14.0;
-        pBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
-        pBtn.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.75];
-        [pBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        [pBtn setTitle:@"试听" forState:UIControlStateNormal];
-        [pBtn addTarget:[VBOverlayHelper shared] action:@selector(previewClip) forControlEvents:UIControlEventTouchUpInside];
-
-        UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(0, 66.0, MIN(bounds.size.width - 24.0, 226.0), 26.0)];
-        sub.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.70];
-        sub.layer.cornerRadius = 8.0;
-        sub.clipsToBounds = YES;
-        sub.textColor = UIColor.whiteColor;
+        UILabel *sub = [[UILabel alloc] initWithFrame:CGRectZero];
+        sub.backgroundColor = UIColor.clearColor;
+        sub.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
         sub.font = [UIFont systemFontOfSize:11.0];
         sub.numberOfLines = 1;
-        sub.text = @" 等待语音...";
-
-        [w.rootViewController.view addSubview:tBtn];
-        [w.rootViewController.view addSubview:mBtn];
-        [w.rootViewController.view addSubview:rBtn];
-        [w.rootViewController.view addSubview:ttsBtn];
-        [w.rootViewController.view addSubview:pBtn];
-        [w.rootViewController.view addSubview:sub];
-        gOverlayWin = w;
-        gToggleBtn = tBtn;
-        gModeBtn = mBtn;
-        gReplayBtn = rBtn;
-        gTTSBtn = ttsBtn;
-        gPreviewBtn = pBtn;
+        sub.textAlignment = NSTextAlignmentLeft;
+        sub.lineBreakMode = NSLineBreakByTruncatingTail;
+        sub.text = @"等待语音…";
+        [gOverlayCard.contentView addSubview:sub];
         gSubtitleLabel = sub;
+        gOverlayWin = w;
         VBUpdateOverlayUI();
     });
 }
