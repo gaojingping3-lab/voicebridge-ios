@@ -5,8 +5,18 @@
 @property (nonatomic, copy, readwrite) NSString *label;
 @property (nonatomic, assign, readwrite) BOOL isConnected;
 @property (nonatomic, strong, nullable) nw_connection_t conn;
-@property (nonatomic, strong) VBConfig *activeConfig;
+@property (nonatomic, copy) NSString *activeKey;
+@property (nonatomic, copy) NSString *activeURL;
+@property (nonatomic, copy) NSString *activeVoice;
+@property (nonatomic, assign) NSInteger activeMode;
 @property (nonatomic, copy) NSString *activeInstructions;
+@property (nonatomic, assign) NSUInteger generation;
+@property (nonatomic, assign) NSUInteger retryDelay;
+@property (nonatomic, assign) NSUInteger responseToken;
+@property (nonatomic, strong, nullable) dispatch_source_t responseTimer;
+@property (nonatomic, copy, nullable) NSString *responseID;
+@property (nonatomic, copy, nullable) NSString *textEventID;
+@property (nonatomic, copy, nullable) NSString *createEventID;
 @property (nonatomic, strong) dispatch_queue_t netQueue;
 @property (nonatomic, strong) NSMutableData *pendingPCM;
 @property (nonatomic, strong) NSMutableArray<NSString *> *recentItemIDs;
@@ -57,37 +67,55 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
 }
 
 - (void)connectWithConfig:(VBConfig *)config instructions:(NSString *)instructions {
-    [self disconnect];
-    NSString *key = [config.apiKey stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (key.length == 0) {
-        [self emitStatus:@"未填 API Key"];
-        [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 无法连接：未填写阿里云百炼 API Key", self.label]];
-        return;
-    }
+    NSString *key = [config.apiKey stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    NSString *urlStr = [[config resolvedWebSocketURL] copy] ?: @"";
+    NSString *voice = [config.voiceName copy];
+    if (!voice.length) voice = @"Tina";
+    NSInteger mode = config.mode;
+    NSString *prompt = [instructions copy] ?: @"";
+    dispatch_async(self.netQueue, ^{
+        if (!self.intentionalClose && (self.conn || self.retryDelay) &&
+            [self.activeKey isEqualToString:key] && [self.activeURL isEqualToString:urlStr] &&
+            [self.activeVoice isEqualToString:voice] && self.activeMode == mode &&
+            [self.activeInstructions isEqualToString:prompt]) return;
 
-    self.intentionalClose = NO;
+        [self disconnectLocked];
+        if (!key.length) {
+            [self emitStatus:@"未填 API Key"];
+            [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 无法连接：未填写阿里云百炼 API Key", self.label]];
+            return;
+        }
+        if (![NSURL URLWithString:urlStr].host.length) {
+            [self emitStatus:@"URL 无效"];
+            [VBConfig appendLog:[NSString stringWithFormat:@"[%@] WebSocket URL 无效: %@", self.label, urlStr]];
+            return;
+        }
+        self.intentionalClose = NO;
+        self.activeKey = key;
+        self.activeURL = urlStr;
+        self.activeVoice = voice;
+        self.activeMode = mode;
+        self.activeInstructions = prompt;
+        [self startConnectionLocked];
+    });
+}
+
+- (void)startConnectionLocked {
+    NSUInteger generation = ++self.generation;
     self.lastServerError = nil;
     self.lastRawMsg = nil;
     self.lastSendErrCode = 0;
-    self.activeConfig = config;
-    self.activeInstructions = instructions ?: @"";
     self.sessionConfigured = NO;
     self.stage = @"握手阶段";
-
-    NSString *urlStr = [config resolvedWebSocketURL];
+    NSString *urlStr = self.activeURL;
     NSURL *url = [NSURL URLWithString:urlStr];
-    if (!url) {
-        [self emitStatus:@"URL 无效"];
-        [VBConfig appendLog:[NSString stringWithFormat:@"[%@] WebSocket URL 无效: %@", self.label, urlStr]];
-        return;
-    }
 
     nw_parameters_t params = nw_parameters_create_secure_tcp(NW_PARAMETERS_DEFAULT_CONFIGURATION, NW_PARAMETERS_DEFAULT_CONFIGURATION);
     nw_protocol_options_t wsOpts = nw_ws_create_options(nw_ws_version_13);
     nw_ws_options_set_auto_reply_ping(wsOpts, true);
     nw_ws_options_set_maximum_message_size(wsOpts, 16 * 1024 * 1024);
 
-    NSString *authVal = [NSString stringWithFormat:@"Bearer %@", key];
+    NSString *authVal = [NSString stringWithFormat:@"Bearer %@", self.activeKey];
     nw_ws_options_add_additional_header(wsOpts, "Authorization", authVal.UTF8String);
 
     nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(params);
@@ -101,15 +129,12 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     __weak VBRealtimeClient *weakSelf = self;
     nw_connection_set_state_changed_handler(conn, ^(nw_connection_state_t state, nw_error_t error) {
         __strong VBRealtimeClient *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.conn != conn || strongSelf.intentionalClose) return;
+        if (!strongSelf || strongSelf.generation != generation || strongSelf.intentionalClose) return;
         if (state == nw_connection_state_ready) {
             strongSelf.stage = @"等待session.created";
             [strongSelf emitStatus:@"初始化会话..."];
-            [strongSelf receiveNextOnConnection:conn];
-        } else if (state == nw_connection_state_failed) {
-            strongSelf.isConnected = NO;
-            strongSelf.responseInFlight = NO;
-            [strongSelf.pendingTextQueue removeAllObjects];
+            [strongSelf receiveNextOnConnection:strongSelf.conn];
+        } else if (state == nw_connection_state_failed || state == nw_connection_state_waiting) {
             int code = error ? nw_error_get_error_code(error) : 0;
             if (strongSelf.lastServerError.length == 0) {
                 [strongSelf emitStatus:[NSString stringWithFormat:@"连接失败(%d)", code]];
@@ -118,10 +143,9 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
                 }
             }
             [VBConfig appendLog:[NSString stringWithFormat:@"[%@] NW连接失败 [%@] err=%d", strongSelf.label, strongSelf.stage, code]];
+            [strongSelf reconnectLocked];
         } else if (state == nw_connection_state_cancelled) {
-            strongSelf.isConnected = NO;
-            strongSelf.responseInFlight = NO;
-            [strongSelf.pendingTextQueue removeAllObjects];
+            [strongSelf reconnectLocked];
         }
     });
 
@@ -131,34 +155,55 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
 }
 
 - (void)disconnect {
+    dispatch_async(self.netQueue, ^{ [self disconnectLocked]; });
+}
+
+- (void)disconnectLocked {
     self.intentionalClose = YES;
+    self.retryDelay = 0;
+    self.activeKey = nil;
+    [self.pendingTextQueue removeAllObjects];
+    [self closeConnectionLocked];
+}
+
+- (void)closeConnectionLocked {
+    self.generation++;
     self.isConnected = NO;
     self.sessionConfigured = NO;
     nw_connection_t oldConn = self.conn;
     self.conn = nil;
-    if (oldConn) {
-        nw_connection_cancel(oldConn);
-    }
-    dispatch_async(self.netQueue, ^{
-        self.pendingPCM.length = 0;
-        [self.recentItemIDs removeAllObjects];
-        [self.pendingTextQueue removeAllObjects];
-        self.responseInFlight = NO;
+    if (oldConn) nw_connection_cancel(oldConn);
+    self.pendingPCM.length = 0;
+    [self.recentItemIDs removeAllObjects];
+    [self finishResponseLocked];
+}
+
+- (void)reconnectLocked {
+    if (self.intentionalClose || !self.conn) return;
+    [self closeConnectionLocked];
+    NSUInteger generation = self.generation;
+    self.retryDelay = self.retryDelay ? MIN(self.retryDelay * 2, 15) : 1;
+    __weak VBRealtimeClient *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)self.retryDelay * NSEC_PER_SEC), self.netQueue, ^{
+        VBRealtimeClient *client = weakSelf;
+        if (!client || client.intentionalClose || client.generation != generation || client.conn) return;
+        [client startConnectionLocked];
     });
 }
 
 - (void)scheduleKeepAlivePing:(nw_connection_t)conn {
+    NSUInteger generation = self.generation;
     __weak VBRealtimeClient *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)), self.netQueue, ^{
         __strong VBRealtimeClient *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.intentionalClose || strongSelf.conn != conn) return;
+        if (!strongSelf || strongSelf.intentionalClose || strongSelf.generation != generation) return;
         nw_protocol_metadata_t pingMeta = nw_ws_create_metadata(nw_ws_opcode_ping);
         nw_content_context_t ctx = nw_content_context_create("ws_ping");
         nw_content_context_set_metadata_for_protocol(ctx, pingMeta);
         nw_connection_send(conn, NULL, ctx, true, ^(nw_error_t sendErr) {
-            if (!sendErr) {
-                [strongSelf scheduleKeepAlivePing:conn];
-            }
+            if (strongSelf.generation != generation) return;
+            if (sendErr) [strongSelf reconnectLocked];
+            else [strongSelf scheduleKeepAlivePing:conn];
         });
     });
 }
@@ -174,22 +219,28 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     nw_content_context_t ctx = nw_content_context_create("ws_text");
     nw_content_context_set_metadata_for_protocol(ctx, wsMeta);
     dispatch_data_t dd = dispatch_data_create(data.bytes, data.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSUInteger generation = self.generation, token = self.responseToken;
+    BOOL responseFrame = [obj[@"type"] isEqual:@"conversation.item.create"] || [obj[@"type"] isEqual:@"response.create"];
+    BOOL sessionFrame = [obj[@"type"] isEqual:@"session.update"];
     __weak VBRealtimeClient *weakSelf = self;
     nw_connection_send(conn, dd, ctx, true, ^(nw_error_t sendErr) {
         if (sendErr) {
             __strong VBRealtimeClient *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.generation != generation) return;
+            if (responseFrame && (!strongSelf.responseInFlight || strongSelf.responseToken != token)) return;
             int sc = nw_error_get_error_code(sendErr);
-            if (strongSelf) strongSelf.lastSendErrCode = sc;
+            strongSelf.lastSendErrCode = sc;
             [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 发送帧失败 err=%d", strongSelf.label ?: @"VB", sc]];
+            if (responseFrame || sessionFrame) [strongSelf reconnectLocked];
         }
     });
 }
 
 - (void)sendSessionUpdate {
-    if (!self.activeConfig || self.sessionConfigured) return;
+    if (!self.conn || self.sessionConfigured) return;
     self.sessionConfigured = YES;
     self.stage = @"配置会话";
-    NSString *voice = self.activeConfig.voiceName.length > 0 ? self.activeConfig.voiceName : @"Tina";
+    NSString *voice = self.activeVoice;
     NSString *evtId = [NSString stringWithFormat:@"event_%lld", (long long)([[NSDate date] timeIntervalSince1970] * 1000.0)];
     NSDictionary *payload = @{
         @"event_id": evtId,
@@ -224,9 +275,10 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
 }
 
 - (void)sendPCM16k:(const int16_t *)samples count:(size_t)count {
-    if (!self.isConnected || !samples || count == 0) return;
+    if (!samples || count == 0) return;
     NSData *chunk = [NSData dataWithBytes:samples length:count * sizeof(int16_t)];
     dispatch_async(self.netQueue, ^{
+        if (!self.isConnected) return;
         [self.pendingPCM appendData:chunk];
         // Send in 40ms chunks (640 samples = 1280 bytes) for lower latency
         const NSUInteger kFrameBytes = 1280;
@@ -242,9 +294,45 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     });
 }
 
+- (void)advanceQueueLocked {
+    if (self.responseInFlight || !self.isConnected || !self.conn || !self.pendingTextQueue.count) return;
+    NSDictionary *next = self.pendingTextQueue.firstObject;
+    [self.pendingTextQueue removeObjectAtIndex:0];
+    [self dispatchWrappedTextLocked:next[@"text"] isDownlink:[next[@"downlink"] boolValue]];
+}
+
+- (void)finishResponseLocked {
+    if (!self.responseInFlight) return;
+    self.responseInFlight = NO;
+    if (self.responseTimer) dispatch_source_cancel(self.responseTimer);
+    self.responseTimer = nil;
+    self.responseID = nil;
+    self.textEventID = nil;
+    self.createEventID = nil;
+    if (self.onResponseDone) self.onResponseDone();
+    [self advanceQueueLocked];
+}
+
+- (void)startResponseTimerLocked {
+    NSUInteger generation = self.generation, token = ++self.responseToken;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.netQueue);
+    self.responseTimer = timer;
+    __weak VBRealtimeClient *weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        VBRealtimeClient *client = weakSelf;
+        if (!client || client.generation != generation || client.responseToken != token || !client.responseInFlight) return;
+        [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 响应超时，重连后继续队列", client.label]];
+        // Retire the socket so late deltas or done cannot affect the next sentence.
+        [client reconnectLocked];
+    });
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 20LL * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, 0);
+    dispatch_resume(timer);
+}
+
 - (void)dispatchWrappedTextLocked:(NSString *)trimmed isDownlink:(BOOL)isDownlink {
     self.responseInFlight = YES;
-    NSInteger mode = self.activeConfig ? self.activeConfig.mode : VBModeTranslateZhToEn;
+    [self startResponseTimerLocked];
+    NSInteger mode = self.activeMode;
     NSString *wrapped = nil;
     if (isDownlink) {
         wrapped = [NSString stringWithFormat:@"Translate the text inside the quotes into natural spoken Simplified Chinese ONLY. Never answer, never output English: 「%@」", trimmed];
@@ -256,8 +344,10 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         wrapped = [NSString stringWithFormat:@"Translate the text inside the quotes into natural spoken English ONLY. Never answer, never output Chinese: 「%@」", trimmed];
     }
     long long ts = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+    self.textEventID = [NSString stringWithFormat:@"evt_txt_%lld_%lu", ts, (unsigned long)self.responseToken];
+    self.createEventID = [NSString stringWithFormat:@"evt_rsp_%lld_%lu", ts + 1, (unsigned long)self.responseToken];
     [self sendJSON:@{
-        @"event_id": [NSString stringWithFormat:@"evt_txt_%lld", ts],
+        @"event_id": self.textEventID,
         @"type": @"conversation.item.create",
         @"item": @{
             @"type": @"message",
@@ -271,7 +361,7 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         }
     }];
     [self sendJSON:@{
-        @"event_id": [NSString stringWithFormat:@"evt_rsp_%lld", ts + 1],
+        @"event_id": self.createEventID,
         @"type": @"response.create"
     }];
 }
@@ -284,35 +374,26 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
     NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (trimmed.length == 0) return;
     dispatch_async(self.netQueue, ^{
-        if (!self.isConnected || !self.conn) return;
-        if (self.responseInFlight) {
-            if (self.pendingTextQueue.count >= 5) {
-                [self.pendingTextQueue removeObjectAtIndex:0];
-            }
-            [self.pendingTextQueue addObject:@{
-                @"text": trimmed,
-                @"downlink": @(isDownlink)
-            }];
-            return;
+        if (!self.isConnected && !self.retryDelay) return;
+        if (self.pendingTextQueue.count >= 5) {
+            [self.pendingTextQueue removeObjectAtIndex:0];
         }
-        [self dispatchWrappedTextLocked:trimmed isDownlink:isDownlink];
+        [self.pendingTextQueue addObject:@{
+            @"text": trimmed,
+            @"downlink": @(isDownlink)
+        }];
+        [self advanceQueueLocked];
     });
 }
 
 - (void)receiveNextOnConnection:(nw_connection_t)conn {
+    NSUInteger generation = self.generation;
     __weak VBRealtimeClient *weakSelf = self;
     nw_connection_receive_message(conn, ^(dispatch_data_t content, nw_content_context_t context, bool is_complete, nw_error_t error) {
         __strong VBRealtimeClient *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.conn != conn || strongSelf.intentionalClose) return;
+        if (!strongSelf || strongSelf.generation != generation || strongSelf.intentionalClose) return;
 
         NSData *rawData = content ? VBDataFromDispatchData(content) : nil;
-        if (rawData.length > 0) {
-            NSString *text = [[NSString alloc] initWithData:rawData encoding:NSUTF8StringEncoding];
-            if (text.length > 0) {
-                [strongSelf handleEventString:text];
-            }
-        }
-
         if (context) {
             nw_protocol_metadata_t meta = nw_content_context_copy_protocol_metadata(context, nw_protocol_copy_ws_definition());
             if (meta && nw_ws_metadata_get_opcode(meta) == nw_ws_opcode_close) {
@@ -322,9 +403,6 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
                     NSData *rData = [rawData subdataWithRange:NSMakeRange(2, rawData.length - 2)];
                     reason = [[NSString alloc] initWithData:rData encoding:NSUTF8StringEncoding] ?: @"";
                 }
-                strongSelf.isConnected = NO;
-                strongSelf.responseInFlight = NO;
-                [strongSelf.pendingTextQueue removeAllObjects];
                 if (strongSelf.lastServerError.length == 0) {
                     [strongSelf emitStatus:[NSString stringWithFormat:@"断开(%u)", (unsigned)cc]];
                     if (strongSelf.onTranscript) {
@@ -332,14 +410,12 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
                     }
                 }
                 [VBConfig appendLog:[NSString stringWithFormat:@"[%@] WS关闭 [%@] code=%u reason=%@", strongSelf.label, strongSelf.stage, (unsigned)cc, reason]];
+                [strongSelf reconnectLocked];
                 return;
             }
         }
 
         if (error) {
-            strongSelf.isConnected = NO;
-            strongSelf.responseInFlight = NO;
-            [strongSelf.pendingTextQueue removeAllObjects];
             int code = nw_error_get_error_code(error);
             if (strongSelf.lastServerError.length == 0) {
                 [strongSelf emitStatus:[NSString stringWithFormat:@"断开(%d)", code]];
@@ -348,20 +424,23 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
                 }
             }
             [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 接收中断 [%@] err=%d send=%d last=%@", strongSelf.label, strongSelf.stage, code, strongSelf.lastSendErrCode, strongSelf.lastRawMsg ?: @""]];
+            [strongSelf reconnectLocked];
             return;
         }
 
-        if (is_complete && !content && !context) {
-            strongSelf.isConnected = NO;
-            strongSelf.responseInFlight = NO;
-            [strongSelf.pendingTextQueue removeAllObjects];
+        if (is_complete && !content && (!context || nw_content_context_get_is_final(context))) {
             if (strongSelf.lastServerError.length == 0) {
                 [strongSelf emitStatus:@"已断开"];
             }
+            [strongSelf reconnectLocked];
             return;
         }
 
-        [strongSelf receiveNextOnConnection:conn];
+        if (rawData.length > 0) {
+            NSString *text = [[NSString alloc] initWithData:rawData encoding:NSUTF8StringEncoding];
+            if (text.length > 0) [strongSelf handleEventString:text];
+        }
+        if (strongSelf.generation == generation) [strongSelf receiveNextOnConnection:conn];
     });
 }
 
@@ -378,14 +457,28 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         self.lastRawMsg = jsonStr.length > 200 ? [jsonStr substringToIndex:200] : jsonStr;
     }
 
+    if ([type hasPrefix:@"response."]) {
+        if (!self.responseInFlight) return;
+        NSDictionary *response = [evt[@"response"] isKindOfClass:[NSDictionary class]] ? evt[@"response"] : nil;
+        NSString *rid = [evt[@"response_id"] isKindOfClass:[NSString class]] ? evt[@"response_id"] : response[@"id"];
+        if ([rid isKindOfClass:[NSString class]] && rid.length) {
+            if (self.responseID && ![self.responseID isEqualToString:rid]) return;
+            self.responseID = rid;
+        }
+        dispatch_source_set_timer(self.responseTimer, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, 0);
+    }
+
     if ([type isEqualToString:@"session.created"]) {
         [self sendSessionUpdate];
     } else if ([type isEqualToString:@"session.updated"]) {
+        if (self.isConnected) return;
         self.isConnected = YES;
+        self.retryDelay = 0;
         self.stage = @"已连接";
         [self emitStatus:@"已连接"];
         [self scheduleKeepAlivePing:self.conn];
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 会话配置完成", self.label]];
+        [self advanceQueueLocked];
     } else if ([type isEqualToString:@"conversation.item.created"]) {
         NSDictionary *item = [evt[@"item"] isKindOfClass:[NSDictionary class]] ? evt[@"item"] : nil;
         NSString *itemId = [item[@"id"] isKindOfClass:[NSString class]] ? item[@"id"] : nil;
@@ -394,8 +487,8 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         }
     } else if ([type isEqualToString:@"response.created"]) {
         if (self.onResponseStart) self.onResponseStart();
-    } else if ([type isEqualToString:@"response.done"]) {
-        if (self.onResponseDone) self.onResponseDone();
+    } else if ([type isEqualToString:@"response.done"] || [type isEqualToString:@"response.cancelled"] ||
+               [type isEqualToString:@"response.canceled"] || [type isEqualToString:@"response.failed"]) {
         if (self.recentItemIDs.count > 0 && self.isConnected && self.conn) {
             NSArray<NSString *> *toDelete = [self.recentItemIDs copy];
             [self.recentItemIDs removeAllObjects];
@@ -409,16 +502,7 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
                 }];
             }
         }
-        self.responseInFlight = NO;
-        if (self.pendingTextQueue.count > 0 && self.isConnected && self.conn) {
-            NSDictionary *next = self.pendingTextQueue.firstObject;
-            [self.pendingTextQueue removeObjectAtIndex:0];
-            NSString *nextText = next[@"text"];
-            BOOL nextDownlink = [next[@"downlink"] boolValue];
-            if (nextText.length > 0) {
-                [self dispatchWrappedTextLocked:nextText isDownlink:nextDownlink];
-            }
-        }
+        [self finishResponseLocked];
     } else if ([type isEqualToString:@"input_audio_buffer.speech_started"]) {
         if (self.onSpeechStart) self.onSpeechStart();
     } else if ([type isEqualToString:@"response.audio.delta"]) {
@@ -436,18 +520,24 @@ static NSData *VBDataFromDispatchData(dispatch_data_t dd) {
         }
     } else if ([type isEqualToString:@"error"] || evt[@"error"] != nil || (type.length == 0 && evt[@"message"] != nil)) {
         NSDictionary *errObj = [evt[@"error"] isKindOfClass:[NSDictionary class]] ? evt[@"error"] : evt;
-        NSString *msg = errObj[@"message"] ?: jsonStr;
+        NSString *msg = [errObj[@"message"] isKindOfClass:[NSString class]] ? errObj[@"message"] : jsonStr;
         NSString *errEvtId = [errObj[@"event_id"] isKindOfClass:[NSString class]] ? errObj[@"event_id"] : ([evt[@"event_id"] isKindOfClass:[NSString class]] ? evt[@"event_id"] : @"");
         if ([errEvtId hasPrefix:@"evt_del_"] || [msg containsString:@"item_not_found"] || [msg containsString:@"conversation.item.delete"]) {
             return;
         }
-        self.responseInFlight = NO;
+        if (([errEvtId hasPrefix:@"evt_txt_"] || [errEvtId hasPrefix:@"evt_rsp_"]) &&
+            ![errEvtId isEqualToString:self.textEventID] && ![errEvtId isEqualToString:self.createEventID]) return;
         self.lastServerError = msg;
         [self emitStatus:@"API 报错"];
         if (self.onTranscript) {
             self.onTranscript(@"报错", msg);
         }
         [VBConfig appendLog:[NSString stringWithFormat:@"[%@] 服务端错误: %@", self.label, msg]];
+        if (!self.isConnected || self.responseID || [errEvtId isEqualToString:self.textEventID]) {
+            [self reconnectLocked];
+        } else {
+            [self finishResponseLocked];
+        }
     }
 }
 
