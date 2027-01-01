@@ -46,6 +46,7 @@ static VBASRClient *gDownlinkASR = nil;
 
 // Lock-free atomic mirrors for the real-time AudioUnit thread (zero ObjC/lock overhead)
 static atomic_bool gEnabledAtom = false;
+static atomic_bool gClientsEnabledAtom = false;
 static atomic_bool gDuckAtom = true;
 static atomic_bool gMuteOrigAtom = true;
 static atomic_int  gModeAtom = 0;
@@ -156,6 +157,10 @@ static UIViewController *VBTopPresenterVC(void) {
     return vc;
 }
 
+static BOOL VBHasAPIKey(VBConfig *cfg) {
+    return [cfg.apiKey stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0;
+}
+
 static void VBSyncAtomicConfig(VBConfig *cfg) {
     if (!cfg) return;
     atomic_store(&gEnabledAtom, cfg.enabled ? true : false);
@@ -198,7 +203,7 @@ static void VBUpdateOverlayUI(void) {
         }
 
         NSString *statusText = gLastStatus ?: @"就绪";
-        if (gConfig.apiKey.length == 0) {
+        if (!VBHasAPIKey(gConfig)) {
             statusText = @"未填 API Key";
         } else if ([statusText isEqualToString:@"未填 API Key"]) {
             statusText = @"就绪";
@@ -263,17 +268,27 @@ static void VBShowSubtitle(NSString *role, NSString *text) {
     });
 }
 
+static void VBDisconnectClientsAndClearRings(void) {
+    atomic_store(&gClientsEnabledAtom, false);
+    atomic_store(&gUpConnectedAtom, false);
+    atomic_store(&gDownConnectedAtom, false);
+    atomic_store(&gUpASRConnectedAtom, false);
+    atomic_store(&gDownASRConnectedAtom, false);
+    [gUplinkClient disconnect];
+    [gDownlinkClient disconnect];
+    [gUplinkASR disconnect];
+    [gDownlinkASR disconnect];
+    VBRingBufferClear(&gUpRing);
+    VBRingBufferClear(&gDownRing);
+}
+
 static void VBEnsureClientsConnected(void) {
     os_unfair_lock_lock(&gStateLock);
     VBConfig *cfg = gConfig;
     os_unfair_lock_unlock(&gStateLock);
     VBSyncAtomicConfig(cfg);
 
-    if (!cfg || !cfg.enabled) {
-        atomic_store(&gUpConnectedAtom, false);
-        atomic_store(&gDownConnectedAtom, false);
-        atomic_store(&gUpASRConnectedAtom, false);
-        atomic_store(&gDownASRConnectedAtom, false);
+    if (!cfg || !cfg.enabled || !VBHasAPIKey(cfg)) {
         atomic_store(&gTTSBusyAtom, false);
         atomic_store(&gPendingTTSAutoArmAtom, false);
         atomic_store(&gReplayHapticArmedAtom, false);
@@ -281,23 +296,13 @@ static void VBEnsureClientsConnected(void) {
         gPendingTTSText = nil;
         os_unfair_lock_unlock(&gStateLock);
         VBStopLocalPreview();
-        [gUplinkClient disconnect];
-        [gDownlinkClient disconnect];
-        [gUplinkASR disconnect];
-        [gDownlinkASR disconnect];
-        VBRingBufferClear(&gUpRing);
-        VBRingBufferClear(&gDownRing);
-        gLastStatus = @"已关闭";
+        VBDisconnectClientsAndClearRings();
+        gLastStatus = cfg.enabled ? @"未填 API Key" : @"已关闭";
         VBUpdateOverlayUI();
         return;
     }
 
-    if (cfg.apiKey.length == 0) {
-        gLastStatus = @"未填 API Key";
-        VBUpdateOverlayUI();
-        return;
-    }
-
+    atomic_store(&gClientsEnabledAtom, true);
     if (!gUplinkClient) {
         gUplinkClient = [[VBRealtimeClient alloc] initWithLabel:@"我"];
         gUplinkClient.onResponseStart = ^{
@@ -323,6 +328,7 @@ static void VBEnsureClientsConnected(void) {
             VBUpdateOverlayUI();
         };
         gUplinkClient.onAudioPCM24k = ^(const int16_t *samples, size_t count) {
+            if (!atomic_load(&gClientsEnabledAtom)) return;
             VBRingBufferWrite(&gUpRing, samples, count);
             if (samples && count > 0) {
                 os_unfair_lock_lock(&gClipLock);
@@ -340,7 +346,8 @@ static void VBEnsureClientsConnected(void) {
             VBShowSubtitle(role, text);
         };
         gUplinkClient.onStatusChange = ^(NSString *status) {
-            BOOL connected = [status isEqualToString:@"已连接"];
+            if (!atomic_load(&gClientsEnabledAtom)) return;
+            BOOL connected = gUplinkClient.isConnected;
             atomic_store(&gUpConnectedAtom, connected);
             gLastStatus = status;
             if (connected) {
@@ -377,8 +384,8 @@ static void VBEnsureClientsConnected(void) {
                 }
             };
             gUplinkASR.onStatusChange = ^(NSString *status) {
-                BOOL ok = [status isEqualToString:@"已连接"];
-                atomic_store(&gUpASRConnectedAtom, ok ? true : false);
+                if (!atomic_load(&gClientsEnabledAtom) || !atomic_load(&gAudioRunningAtom)) return;
+                atomic_store(&gUpASRConnectedAtom, gUplinkASR.isConnected);
                 if ([status hasPrefix:@"识别报错"] || [status hasPrefix:@"识别断开"] || [status hasPrefix:@"ASR"]) {
                     VBShowSubtitle(@"识别", status);
                 }
@@ -394,13 +401,15 @@ static void VBEnsureClientsConnected(void) {
         if (!gDownlinkClient) {
             gDownlinkClient = [[VBRealtimeClient alloc] initWithLabel:@"对方"];
             gDownlinkClient.onAudioPCM24k = ^(const int16_t *samples, size_t count) {
+                if (!atomic_load(&gClientsEnabledAtom)) return;
                 VBRingBufferWrite(&gDownRing, samples, count);
             };
             gDownlinkClient.onTranscript = ^(NSString *role, NSString *text) {
                 VBShowSubtitle(role, text);
             };
-            gDownlinkClient.onStatusChange = ^(NSString *status) {
-                atomic_store(&gDownConnectedAtom, [status isEqualToString:@"已连接"] ? true : false);
+            gDownlinkClient.onStatusChange = ^(__unused NSString *status) {
+                if (!atomic_load(&gClientsEnabledAtom) || atomic_load(&gModeAtom) != VBModeBilingualZhEn) return;
+                atomic_store(&gDownConnectedAtom, gDownlinkClient.isConnected);
             };
         }
         [gDownlinkClient connectWithConfig:cfg instructions:[cfg downlinkInstructions]];
@@ -412,8 +421,9 @@ static void VBEnsureClientsConnected(void) {
                         [gDownlinkClient sendTextForSpeech:text isDownlink:YES];
                     }
                 };
-                gDownlinkASR.onStatusChange = ^(NSString *status) {
-                    atomic_store(&gDownASRConnectedAtom, [status isEqualToString:@"已连接"] ? true : false);
+                gDownlinkASR.onStatusChange = ^(__unused NSString *status) {
+                    if (!atomic_load(&gClientsEnabledAtom) || !atomic_load(&gAudioRunningAtom) || atomic_load(&gModeAtom) != VBModeBilingualZhEn) return;
+                    atomic_store(&gDownASRConnectedAtom, gDownlinkASR.isConnected);
                 };
             }
             [gDownlinkASR connectWithConfig:cfg language:@"en"];
@@ -440,12 +450,12 @@ static void VBReloadConfig(void) {
     gConfig = fresh;
     os_unfair_lock_unlock(&gStateLock);
     VBSyncAtomicConfig(fresh);
-    if (fresh.apiKey.length == 0) {
+    if (!VBHasAPIKey(fresh)) {
         gLastStatus = @"未填 API Key";
     } else if (!atomic_load(&gUpConnectedAtom)) {
         gLastStatus = @"就绪";
     }
-    if (gActiveCallUnit) {
+    if (gActiveCallUnit || !VBHasAPIKey(fresh)) {
         VBEnsureClientsConnected();
     } else {
         VBUpdateOverlayUI();
@@ -463,7 +473,7 @@ static void VBPromptAPIKeyInApp(void) {
         [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
             tf.text = cur.apiKey ?: @"";
             tf.placeholder = @"sk-...";
-            tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+            tf.clearButtonMode = UITextFieldViewWhileEditing;
             tf.autocorrectionType = UITextAutocorrectionTypeNo;
             tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
         }];
@@ -479,7 +489,7 @@ static void VBPromptAPIKeyInApp(void) {
             [cfg saveToDiskAndNotify:YES];
             VBSyncAtomicConfig(cfg);
             gLastStatus = (cfg.apiKey.length > 0) ? @"就绪" : @"未填 API Key";
-            if (gActiveCallUnit && cfg.enabled && cfg.apiKey.length > 0) {
+            if (gActiveCallUnit || !VBHasAPIKey(cfg)) {
                 VBEnsureClientsConnected();
             } else {
                 VBUpdateOverlayUI();
@@ -533,7 +543,8 @@ static void VBStopLocalPreview(void) {
 static void VBPromptTTSInApp(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         VBConfig *cur = [VBConfig loadFromDisk];
-        if (cur.apiKey.length == 0) {
+        if (!VBHasAPIKey(cur)) {
+            VBReloadConfig();
             VBPromptAPIKeyInApp();
             return;
         }
@@ -551,7 +562,7 @@ static void VBPromptTTSInApp(void) {
                                                              preferredStyle:UIAlertControllerStyleAlert];
         [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
             tf.placeholder = @"输入想发出的话...";
-            tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+            tf.clearButtonMode = UITextFieldViewWhileEditing;
             tf.returnKeyType = UIReturnKeyDone;
         }];
         [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -565,13 +576,17 @@ static void VBPromptTTSInApp(void) {
             gConfig = cfg;
             os_unfair_lock_unlock(&gStateLock);
             VBSyncAtomicConfig(cfg);
+            if (!VBHasAPIKey(cfg)) {
+                VBEnsureClientsConnected();
+                return;
+            }
             BOOL stillInCall = (gActiveCallUnit != NULL && atomic_load(&gAudioRunningAtom));
             atomic_store(&gTTSBusyAtom, true);
             atomic_store(&gPendingTTSAutoArmAtom, !stillInCall);
             if (!stillInCall) atomic_store(&gReplayArmedAtom, false);
             VBShowSubtitle(stillInCall ? @"通话合成" : @"合成中", val);
             VBUpdateOverlayUI();
-            if (gUplinkClient && gUplinkClient.isConnected) {
+            if (atomic_load(&gClientsEnabledAtom) && gUplinkClient && gUplinkClient.isConnected) {
                 [gUplinkClient sendTextForSpeech:val];
             } else {
                 os_unfair_lock_lock(&gStateLock);
@@ -765,6 +780,7 @@ static OSStatus VBRenderCallback(void *inRefCon, AudioUnitRenderActionFlags *ioA
     if (origProc) {
         err = origProc(origRef, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
     }
+    if (err != noErr) return err;
     if (!atomic_load(&gEnabledAtom) || !ioData || ioData->mNumberBuffers == 0) return err;
 
     if (atomic_load(&gModeAtom) == VBModeBilingualZhEn) {
@@ -825,7 +841,6 @@ static OSStatus VBHookAudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID
         }
         os_unfair_lock_unlock(&gSlotLock);
         if (cb->inputProc != NULL) {
-            gActiveCallUnit = inUnit;
             if (!gLoggedAudioUnit) {
                 gLoggedAudioUnit = YES;
                 [VBConfig appendLog:[NSString stringWithFormat:@"捕获通话 AudioUnit (in=%.0fHz ch=%u float=%d ni=%d out=%.0fHz)", inRate, (unsigned)inCh, inF ? 1 : 0, inNI ? 1 : 0, outRate]];
@@ -849,7 +864,6 @@ static OSStatus VBHookAudioUnitSetProperty(AudioUnit inUnit, AudioUnitPropertyID
         }
         os_unfair_lock_unlock(&gSlotLock);
         if (shouldHook) {
-            gActiveCallUnit = inUnit;
             AURenderCallbackStruct hooked = { VBRenderCallback, (void *)inUnit };
             return gOrigAudioUnitSetProperty(inUnit, inID, inScope, inElement, &hooked, sizeof(hooked));
         }
@@ -864,47 +878,56 @@ static OSStatus VBHookAudioOutputUnitStart(AudioUnit ci) {
     if (s && s->isCallUnit) isCall = YES;
     os_unfair_lock_unlock(&gSlotLock);
 
-    if (isCall) {
-        gActiveCallUnit = ci;
-        atomic_store(&gAudioRunningAtom, true);
-        VBStopLocalPreview();
-        if (atomic_load(&gEnabledAtom) && atomic_exchange(&gReplayArmedAtom, false)) {
-            VBRingBufferClear(&gUpRing);
-            BOOL hasClip = NO;
-            os_unfair_lock_lock(&gClipLock);
-            if (gLastClipLen > 0) {
-                VBRingBufferWrite(&gUpRing, gLastClip, gLastClipLen);
-                hasClip = YES;
-            }
-            os_unfair_lock_unlock(&gClipLock);
-            atomic_store(&gReplayHapticArmedAtom, hasClip);
-            atomic_store(&gSuppressMicUploadAtom, true);
-            VBUpdateOverlayUI();
-            return gOrigAudioOutputUnitStart(ci);
+    if (!isCall) return gOrigAudioOutputUnitStart(ci);
+    VBStopLocalPreview();
+    // Preload replay before the first render, but publish running state only on success.
+    BOOL replay = atomic_load(&gEnabledAtom) && atomic_exchange(&gReplayArmedAtom, false);
+    if (replay) {
+        VBRingBufferClear(&gUpRing);
+        BOOL hasClip = NO;
+        os_unfair_lock_lock(&gClipLock);
+        if (gLastClipLen > 0) {
+            VBRingBufferWrite(&gUpRing, gLastClip, gLastClipLen);
+            hasClip = YES;
         }
+        os_unfair_lock_unlock(&gClipLock);
+        atomic_store(&gReplayHapticArmedAtom, hasClip);
+        atomic_store(&gSuppressMicUploadAtom, true);
+    }
+    OSStatus err = gOrigAudioOutputUnitStart(ci);
+    if (err != noErr) {
+        if (replay) {
+            VBRingBufferClear(&gUpRing);
+            atomic_store(&gReplayHapticArmedAtom, false);
+            atomic_store(&gSuppressMicUploadAtom, false);
+            atomic_store(&gReplayArmedAtom, true);
+            VBUpdateOverlayUI();
+        }
+        return err;
+    }
+    gActiveCallUnit = ci;
+    atomic_store(&gAudioRunningAtom, true);
+    if (replay) {
+        VBUpdateOverlayUI();
+    } else {
         atomic_store(&gReplayHapticArmedAtom, false);
         atomic_store(&gSuppressMicUploadAtom, false);
         VBReloadConfig();
     }
-    return gOrigAudioOutputUnitStart(ci);
+    return err;
+}
+
+static void VBClearActiveCall(AudioUnit ci) {
+    if (!ci || ci != gActiveCallUnit) return;
+    gActiveCallUnit = NULL;
+    atomic_store(&gAudioRunningAtom, false);
+    atomic_store(&gSuppressMicUploadAtom, false);
+    atomic_store(&gReplayHapticArmedAtom, false);
+    VBDisconnectClientsAndClearRings();
 }
 
 static OSStatus VBHookAudioOutputUnitStop(AudioUnit ci) {
-    if (ci == gActiveCallUnit) {
-        atomic_store(&gAudioRunningAtom, false);
-        atomic_store(&gSuppressMicUploadAtom, false);
-        atomic_store(&gReplayHapticArmedAtom, false);
-        atomic_store(&gUpConnectedAtom, false);
-        atomic_store(&gDownConnectedAtom, false);
-        atomic_store(&gUpASRConnectedAtom, false);
-        atomic_store(&gDownASRConnectedAtom, false);
-        [gUplinkClient disconnect];
-        [gDownlinkClient disconnect];
-        [gUplinkASR disconnect];
-        [gDownlinkASR disconnect];
-        VBRingBufferClear(&gUpRing);
-        VBRingBufferClear(&gDownRing);
-    }
+    VBClearActiveCall(ci);
     return gOrigAudioOutputUnitStop(ci);
 }
 
@@ -918,20 +941,7 @@ static OSStatus VBHookAudioComponentInstanceDispose(AudioComponentInstance inIns
             }
         }
         os_unfair_lock_unlock(&gSlotLock);
-        if ((AudioUnit)inInstance == gActiveCallUnit) {
-            gActiveCallUnit = NULL;
-            atomic_store(&gAudioRunningAtom, false);
-            atomic_store(&gSuppressMicUploadAtom, false);
-            atomic_store(&gReplayHapticArmedAtom, false);
-            atomic_store(&gUpConnectedAtom, false);
-            atomic_store(&gDownConnectedAtom, false);
-            atomic_store(&gUpASRConnectedAtom, false);
-            atomic_store(&gDownASRConnectedAtom, false);
-            [gUplinkClient disconnect];
-            [gDownlinkClient disconnect];
-            [gUplinkASR disconnect];
-            [gDownlinkASR disconnect];
-        }
+        VBClearActiveCall((AudioUnit)inInstance);
     }
     return gOrigAudioComponentInstanceDispose(inInstance);
 }
@@ -956,10 +966,11 @@ static OSStatus VBHookAudioComponentInstanceDispose(AudioComponentInstance inIns
 }
 - (void)toggleEnabled {
     VBConfig *fresh = [VBConfig loadFromDisk];
-    if (fresh.apiKey.length == 0) {
+    if (!VBHasAPIKey(fresh)) {
         os_unfair_lock_lock(&gStateLock);
         gConfig = fresh;
         os_unfair_lock_unlock(&gStateLock);
+        VBEnsureClientsConnected();
         VBPromptAPIKeyInApp();
         return;
     }
@@ -1048,7 +1059,7 @@ static OSStatus VBHookAudioComponentInstanceDispose(AudioComponentInstance inIns
     player.delegate = self;
     gPreviewPlayer = player;
     [player play];
-    VBShowSubtitle(@"试听中", [NSString stringWithFormat:@"正在本地试听 %.1fs...", sec]);
+    VBShowSubtitle(@"试听中", [NSString stringWithFormat:@"%.1fs...", sec]);
     VBUpdateOverlayUI();
 }
 - (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
@@ -1109,16 +1120,16 @@ static void VBSetupFloatingUI(void) {
         UIButton *mBtn = [UIButton buttonWithType:UIButtonTypeCustom];
         mBtn.frame = CGRectMake(0, 34.0, 58.0, 28.0);
         mBtn.layer.cornerRadius = 14.0;
-        mBtn.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.85];
         mBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+        mBtn.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.85];
         [mBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         [mBtn addTarget:[VBOverlayHelper shared] action:@selector(cycleMode) forControlEvents:UIControlEventTouchUpInside];
 
         UIButton *rBtn = [UIButton buttonWithType:UIButtonTypeCustom];
         rBtn.frame = CGRectMake(62.0, 34.0, 72.0, 28.0);
         rBtn.layer.cornerRadius = 14.0;
-        rBtn.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.75];
         rBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+        rBtn.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.75];
         [rBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         [rBtn setTitle:@"灌入 (无)" forState:UIControlStateNormal];
         [rBtn addTarget:[VBOverlayHelper shared] action:@selector(triggerReplay) forControlEvents:UIControlEventTouchUpInside];
@@ -1126,8 +1137,8 @@ static void VBSetupFloatingUI(void) {
         UIButton *ttsBtn = [UIButton buttonWithType:UIButtonTypeCustom];
         ttsBtn.frame = CGRectMake(138.0, 34.0, 42.0, 28.0);
         ttsBtn.layer.cornerRadius = 14.0;
-        ttsBtn.backgroundColor = [UIColor colorWithRed:0.42 green:0.36 blue:0.90 alpha:0.92];
         ttsBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+        ttsBtn.backgroundColor = [UIColor colorWithRed:0.42 green:0.36 blue:0.90 alpha:0.92];
         [ttsBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         [ttsBtn setTitle:@"打字" forState:UIControlStateNormal];
         [ttsBtn addTarget:[VBOverlayHelper shared] action:@selector(promptTTS) forControlEvents:UIControlEventTouchUpInside];
@@ -1135,8 +1146,8 @@ static void VBSetupFloatingUI(void) {
         UIButton *pBtn = [UIButton buttonWithType:UIButtonTypeCustom];
         pBtn.frame = CGRectMake(184.0, 34.0, 42.0, 28.0);
         pBtn.layer.cornerRadius = 14.0;
-        pBtn.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.75];
         pBtn.titleLabel.font = [UIFont boldSystemFontOfSize:10.5];
+        pBtn.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.75];
         [pBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
         [pBtn setTitle:@"试听" forState:UIControlStateNormal];
         [pBtn addTarget:[VBOverlayHelper shared] action:@selector(previewClip) forControlEvents:UIControlEventTouchUpInside];
